@@ -1,0 +1,15 @@
+{
+  "name": "bookmark-manager",
+  "version": "1.0.0",
+  "private": true,
+  "description": "纯前端本地书签管理工具，零构建、数据存本地",
+  "scripts": {
+    "start": "python -m http.server 8000",
+    "test": "node tests/run-tests.js && node tests/smoke.js",
+    "test:unit": "node tests/run-tests.js",
+    "test:smoke": "node tests/smoke.js"
+  },
+  "devDependencies": {
+    "jsdom": "^24.0.0"
+  }
+}

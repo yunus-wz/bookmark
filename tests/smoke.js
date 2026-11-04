@@ -1,0 +1,630 @@
+/**
+ * 冒烟测试：在 jsdom 里真实加载 index.html 并模拟用户操作。
+ * 覆盖：初始化、示例数据、搜索、文件夹筛选、去重、文件夹增删改名、
+ * 拖拽移动、剪贴板（Ctrl+C/V）、文件夹整棵复制、全选删除、导入、导出。
+ * 运行：node tests/smoke.js
+ */
+const fs = require('fs');
+const path = require('path');
+const { JSDOM, VirtualConsole } = require('jsdom');
+
+const root = path.join(__dirname, '..');
+const errors = [];
+
+const vc = new VirtualConsole();
+vc.on('jsdomError', function (e) {
+  errors.push('jsdomError: ' + (e && e.message));
+});
+vc.on('error', function (msg) {
+  errors.push('console.error: ' + msg);
+});
+
+let pass = 0;
+let fail = 0;
+function check(cond, name, extra) {
+  if (cond) {
+    pass++;
+    console.log('  ✓ ' + name);
+  } else {
+    fail++;
+    console.log('  ✗ ' + name + (extra ? '  → ' + extra : ''));
+  }
+}
+const sleep = function (ms) {
+  return new Promise(function (r) {
+    setTimeout(r, ms);
+  });
+};
+async function until(fn, ms) {
+  const deadline = Date.now() + (ms || 8000);
+  while (Date.now() < deadline) {
+    if (fn()) return true;
+    await sleep(50);
+  }
+  return false;
+}
+
+(async function main() {
+  const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+  const dom = new JSDOM(html, {
+    url: 'http://127.0.0.1:8321/',
+    runScripts: 'dangerously',
+    pretendToBeVisual: true,
+    virtualConsole: vc
+  });
+  const win = dom.window;
+  const doc = win.document;
+  win.addEventListener('error', function (e) {
+    errors.push('window.onerror: ' + (e.message || e));
+  });
+  if (!win.URL.createObjectURL) {
+    win.URL.createObjectURL = function () {
+      return 'blob:stub';
+    };
+    win.URL.revokeObjectURL = function () {};
+  }
+  win.confirm = function () {
+    return true;
+  };
+  win.alert = function () {};
+
+  ['util.js', 'store.js', 'parser.js', 'app.js'].forEach(function (f) {
+    const s = doc.createElement('script');
+    s.textContent = fs.readFileSync(path.join(root, 'assets', 'js', f), 'utf8');
+    doc.body.appendChild(s);
+  });
+
+  await sleep(300);
+
+  const $ = function (id) {
+    return doc.getElementById(id);
+  };
+  const q = function (sel) {
+    return doc.querySelectorAll(sel);
+  };
+
+  // 工具：合成拖拽事件与快捷键
+  function makeDT() {
+    return {
+      _d: {},
+      setData(k, v) {
+        this._d[k] = String(v);
+      },
+      getData(k) {
+        return this._d[k];
+      },
+      setDragImage() {},
+      effectAllowed: '',
+      dropEffect: ''
+    };
+  }
+  function fire(el, type, opts) {
+    const e = new win.Event(type, { bubbles: true, cancelable: true });
+    e.dataTransfer = makeDT();
+    if (opts) Object.assign(e, opts);
+    el.dispatchEvent(e);
+    return e;
+  }
+  function hotkey(key) {
+    doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: key, ctrlKey: true, bubbles: true, cancelable: true }));
+  }
+  function treeRowByName(name) {
+    return (
+      Array.prototype.find.call(q('#folderTree .tree-row'), function (el) {
+        return el.querySelector('.tree-name').textContent === name;
+      }) || null
+    );
+  }
+  function itemByTitle(t) {
+    return (
+      Array.prototype.find.call(q('#grid .item'), function (el) {
+        return el.textContent.indexOf(t) > -1;
+      }) || null
+    );
+  }
+  // 按网址定位卡片（标题会被后台刷新，按标题找会失效）
+  function itemByUrl(u) {
+    return (
+      Array.prototype.find.call(q('#grid .item[data-type="bookmark"]'), function (el) {
+        var a = el.querySelector('a[data-act="visit"]');
+        return a && a.getAttribute('data-url') === u;
+      }) || null
+    );
+  }
+  // 按标题精确选中某条书签的勾选框（不依赖列表顺序，避免“拖入文件夹后 order 变 0”导致错位）
+  function selectByTitle(t) {
+    var item = Array.prototype.find.call(q('#grid .item'), function (el) {
+      var a = el.querySelector('.item-title');
+      return a && a.textContent.trim() === t;
+    });
+    if (!item) return false;
+    var cb = item.querySelector('input[data-act="select"]');
+    cb.click();
+    return true;
+  }
+  // 在中间区按名点击文件夹卡片（进入该子文件夹）
+  function folderCardByName(name) {
+    return (
+      Array.prototype.find.call(q('#grid .item.folder-item'), function (el) {
+        var a = el.querySelector('.item-title');
+        return a && a.textContent.trim() === name;
+      }) || null
+    );
+  }
+  function lsMarks() {
+    return JSON.parse(win.localStorage.getItem('bookmark-manager:v1') || '[]');
+  }
+  function lsFolders() {
+    return JSON.parse(win.localStorage.getItem('bookmark-manager:folders:v1') || '[]');
+  }
+  function promptAnswer(v) {
+    $('promptInput').value = v;
+    $('btnPromptOk').click();
+  }
+
+  console.log('\n初始化');
+  check(errors.length === 0, '加载过程无 JS 报错', errors.join(' | '));
+  check($('emptyState').style.display === 'block', '空库时显示引导页');
+  check(q('#viewList .side-item').length === 2, '视图精简为 2 个（全部书签 / 重复项）');
+  check(q('link[rel="icon"]').length === 1, '页面已声明 favicon');
+  check(q('#tagCloud, #maskStats, #maskTags, #btnManageTags').length === 0, '标签 / 统计相关 DOM 已移除');
+  check(q('#bulkbar #bulkCopy, #bulkbar #bulkCut').length === 2, '批量条提供复制 / 剪切');
+  check(q('#selectAll').length === 1, '工具栏有全选框');
+
+  console.log('\n载入示例数据');
+  doc.querySelector('[data-act="demo"]').click();
+  await sleep(300);
+  check(q('#grid .item[data-type="bookmark"]').length === 4, '根视图只渲染 4 条未归类书签（不展开文件夹）', '实际 ' + q('#grid .item[data-type="bookmark"]').length);
+  check(q('#folderTree .tree-row').length === 4, '顶层文件夹 4 个（技术/设计/阅读/工具）', '实际 ' + q('#folderTree .tree-row').length);
+
+  console.log('\n搜索');
+  $('searchInput').value = 'vue';
+  $('searchInput').dispatchEvent(new win.Event('input'));
+  await sleep(400);
+  check(q('#grid .item[data-type="bookmark"]').length === 1, '搜索 "vue" 命中 1 条');
+  check(q('#grid mark').length > 0, '关键词高亮');
+  $('searchClear').click();
+  await sleep(300);
+
+  console.log('\n文件夹筛选与展开（只显示直接归属，不展开子文件夹）');
+  treeRowByName('技术').click();
+  await sleep(250);
+  // 「技术」直接归属 2 条（web.dev / CSS Grid），子文件夹「前端」下的书签不再列出
+  check(q('#grid .item[data-type="bookmark"]').length === 2, '「技术」下只显示 2 条直接书签', '实际 ' + q('#grid .item[data-type="bookmark"]').length);
+  check(q('#grid .item.folder-item').length === 1, '「技术」下显示 1 个直接子文件夹（前端）', '实际 ' + q('#grid .item.folder-item').length);
+  doc.querySelector('[data-view="all"]').click();
+  await sleep(250);
+  check(q('#grid .item[data-type="bookmark"]').length === 4, '「全部书签」清除文件夹筛选后回到根视图（4 条未归类）');
+
+  console.log('\n新建 / 重命名文件夹');
+  $('btnAddFolder').click();
+  await sleep(120);
+  promptAnswer('测试目录');
+  await sleep(250);
+  check(treeRowByName('测试目录') !== null, '顶层出现「测试目录」');
+  treeRowByName('测试目录').querySelector('[data-op="rename"]').click();
+  await sleep(120);
+  promptAnswer('暂存区');
+  await sleep(250);
+  check(treeRowByName('暂存区') !== null && treeRowByName('测试目录') === null, '重命名为「暂存区」');
+
+  console.log('\n拖拽：书签 → 文件夹');
+  const dragItem = itemByTitle('Hacker News');
+  check(dragItem !== null, '找到待拖拽的根层书签');
+  const targetRow = treeRowByName('暂存区');
+  // jsdom 无布局，手动给一个可计算三分区的高度（clientY=50 → 中间 → 移入）
+  targetRow.getBoundingClientRect = function () {
+    return { top: 0, height: 100, bottom: 100, left: 0, right: 100, width: 100 };
+  };
+  fire(dragItem, 'dragstart');
+  fire(targetRow, 'dragover', { clientY: 50 });
+  check(targetRow.classList.contains('drop-into'), 'dragover 出现移入指示');
+  fire(targetRow, 'drop', { clientY: 50 });
+  await sleep(300);
+  check(
+    lsMarks().filter(function (b) {
+      return b.title === 'Hacker News';
+    })[0].folder === '暂存区',
+    '书签被拖入「暂存区」'
+  );
+
+  console.log('\n拖拽：文件夹移入另一文件夹');
+  const stashRow = treeRowByName('暂存区');
+  stashRow.getBoundingClientRect = function () {
+    return { top: 0, height: 100, bottom: 100, left: 0, right: 100, width: 100 };
+  };
+  fire(treeRowByName('阅读'), 'dragstart');
+  fire(stashRow, 'dragover', { clientY: 50 });
+  fire(stashRow, 'drop', { clientY: 50 });
+  await sleep(300);
+  const movedFolder = lsFolders().find(function (f) {
+    return f.name === '阅读';
+  });
+  const parentName = (lsFolders().find(function (f) {
+    return f.id === movedFolder.parentId;
+  }) || {}).name;
+  check(parentName === '暂存区', '「阅读」成为「暂存区」的子文件夹', '实际 parent=' + parentName);
+  // 拖回顶层：拖到「工具」的上沿分区（before）
+  const toolRow = treeRowByName('工具');
+  toolRow.getBoundingClientRect = function () {
+    return { top: 0, height: 100, bottom: 100, left: 0, right: 100, width: 100 };
+  };
+  fire(treeRowByName('阅读'), 'dragstart');
+  fire(toolRow, 'dragover', { clientY: 5 });
+  check(toolRow.classList.contains('drop-before'), 'dragover 上沿出现“排到前面”指示');
+  fire(toolRow, 'drop', { clientY: 5 });
+  await sleep(300);
+  const reading2 = lsFolders().find(function (f) {
+    return f.name === '阅读';
+  });
+  check((reading2.parentId || '') === '', '「阅读」通过 before 分区移回顶层', '实际 parent=' + reading2.parentId);
+
+  console.log('\n剪贴板：书签复制粘贴');
+  $('bulkClear').click(); // 拖拽过程中可能残留单条选中
+  await sleep(150);
+  // MDN / Vue 位于「技术/前端」子文件夹；根视图只显示未归类书签，
+  // 需先进入该子文件夹才能看到并选中这两条书签
+  treeRowByName('技术').click();
+  await sleep(200);
+  var feCard = folderCardByName('前端');
+  check(feCard !== null, '在「技术」下看到「前端」文件夹卡片');
+  feCard.click();
+  await sleep(250);
+  const selA = selectByTitle('MDN JavaScript 文档');
+  const selB = selectByTitle('Vue 3 源码仓库');
+  check(selA && selB, '按标题选中 2 条（MDN / Vue）');
+  await sleep(200);
+  check($('bulkbar').classList.contains('show') && $('bulkCount').textContent === '2', '选中 2 条');
+  hotkey('c');
+  await sleep(150);
+  // 粘贴到「工具」文件夹：进入工具视图后再粘贴
+  treeRowByName('工具').click();
+  await sleep(200);
+  hotkey('v');
+  await sleep(350);
+  const toolCount = lsMarks().filter(function (b) {
+    return (lsFolders().find(function (f) {
+      return f.id === b.folderId;
+    }) || {}).name === '工具';
+  }).length;
+  check(toolCount === 7, '粘贴后「工具」共 7 条（5+2）', '实际 ' + toolCount);
+  check(lsMarks().length === 27, '复制不移动，总数 27', '实际 ' + lsMarks().length);
+
+  console.log('\n剪贴板：文件夹整棵复制（含子文件夹）');
+  treeRowByName('技术').click();
+  await sleep(200);
+  $('bulkClear').click();
+  await sleep(150);
+  hotkey('c'); // 无书签选中 → 复制当前选中的文件夹（技术，含子文件夹 前端）
+  await sleep(150);
+  treeRowByName('设计').click();
+  await sleep(200);
+  hotkey('v');
+  await sleep(350);
+  // 6（demo + 暂存区）+2（技术-copy + 前端-copy）= 8
+  check(lsFolders().length === 8, '文件夹实体 6+2=8', '实际 ' + lsFolders().length);
+  const designId = (lsFolders().find(function (f) {
+    return f.name === '设计';
+  }) || {}).id;
+  const techCopy = lsFolders().find(function (f) {
+    return f.name === '技术' && f.parentId === designId;
+  });
+  check(!!techCopy, '「设计」下出现复制出的「技术」');
+  const frontendCopy = lsFolders().find(function (f) {
+    return f.parentId === (techCopy && techCopy.id);
+  });
+  check(!!frontendCopy, '复制出的技术含子文件夹「前端」');
+  // 技术(2) + 前端(7) = 9 条书签应被一并复制
+  const copiedBookmarkCount = lsMarks().filter(function (b) {
+    return b.folderId === (techCopy && techCopy.id) || b.folderId === (frontendCopy && frontendCopy.id);
+  }).length;
+  check(copiedBookmarkCount === 9, '文件夹里的书签被一起复制（复制出 9 条：技术 2 + 前端 7）', '实际 ' + copiedBookmarkCount);
+
+  console.log('\n删除文件夹（级联）');
+  const copiedRow = doc.querySelector('#folderTree .tree-row[data-id="' + (techCopy && techCopy.id) + '"]');
+  check(copiedRow !== null, '「设计」下出现复制出的「技术」行');
+  copiedRow.querySelector('[data-op="del"]').click();
+  await sleep(300);
+  check(
+    lsFolders().filter(function (f) {
+      return f.name === '技术';
+    }).length === 1,
+    '删除后仅剩 1 个「技术」（原顶层）'
+  );
+  check(
+    lsFolders().filter(function (f) {
+      return f.parentId === designId && f.name === '技术';
+    }).length === 0,
+    '「设计」下的复制体已删除'
+  );
+  check(lsFolders().length === 6, '文件夹回到 6 个');
+  check(lsMarks().length === 27, '级联删除了复制出的 9 条书签（回到 27）', '实际 ' + lsMarks().length);
+
+  console.log('\n全选 + 批量删除');
+  // 切回全部视图并清掉文件夹筛选
+  doc.querySelector('[data-view="all"]').click();
+  await sleep(200);
+  $('selectAll').click();
+  await sleep(200);
+  // 根视图只渲染当前可见项（未归类书签 + 顶层文件夹卡片），全选应选中这些可见项
+  const expectedSelectAll = q('#grid .item').length;
+  check(
+    $('bulkCount').textContent === String(expectedSelectAll),
+    '全选选中当前列表可见全部（书签 + 文件夹卡片）',
+    '实际 ' + $('bulkCount').textContent + ' 期望 ' + expectedSelectAll
+  );
+  $('bulkDelete').click();
+  await sleep(500);
+  check(lsMarks().length === 0 && q('#grid .item').length === 0, '批量删除后清空');
+  check(lsFolders().length === 0, '批量删除同时清掉文件夹');
+
+  console.log('\n导入浏览器书签文件');
+  // 先清空现有数据，保证导入测试从空库开始（走「设置 → 清空全部数据」）
+  $('btnMore').click();
+  await sleep(150);
+  var setItem = Array.prototype.find.call(q('#moreMenu div'), function (d) {
+    return d.getAttribute('data-k') === 'settings';
+  });
+  check(!!setItem, '更多菜单含「设置」入口');
+  setItem.click();
+  await sleep(250);
+  var clearBtn = $('settingsBody').querySelector('[data-s="clear"]');
+  check(!!clearBtn, '设置面板含「清空全部数据」');
+  clearBtn.click();
+  await sleep(350);
+  check(lsMarks().length === 0 && lsFolders().length === 0, '清空后库为空（书签与文件夹）');
+  $('btnImport').click();
+  await sleep(150);
+  const sampleHtml = fs.readFileSync(path.join(root, 'samples', 'bookmarks-example.html'), 'utf8');
+  const input = $('fileInput');
+  const file = new win.File([sampleHtml], 'bookmarks-example.html', { type: 'text/html' });
+  Object.defineProperty(input, 'files', { value: [file], configurable: true });
+  input.dispatchEvent(new win.Event('change'));
+  await sleep(400);
+  check(/10 条书签/.test($('previewBox').innerHTML), '预览解析到 10 条');
+  $('btnDoImport').click();
+  await sleep(500);
+  check(lsMarks().length === 9, '导入 9 条（同批 utm 重复被跳过，根视图仅渲染未归类项）', '实际 ' + lsMarks().length);
+  check(
+    q('#folderTree .tree-row').length === 2,
+    '顶层目录 2 个（技术 / 设计）',
+    '实际 ' + q('#folderTree .tree-row').length
+  );
+
+  console.log('\n重复导入保护');
+  Object.defineProperty(input, 'files', { value: [new win.File([sampleHtml], 'b.html', { type: 'text/html' })], configurable: true });
+  input.dispatchEvent(new win.Event('change'));
+  await sleep(400);
+  $('btnDoImport').click();
+  await sleep(400);
+  check(lsMarks().length === 9, '重复导入全部被跳过（总数仍为 9）', '实际 ' + lsMarks().length);
+
+  console.log('\n导出与持久化');
+  const P = win.BMParser;
+  const U = win.BMUtil;
+  check(P.parseNetscape(P.exportNetscape(lsMarks())).bookmarks.length === 9, '导出 HTML 后可原样解析回来');
+  check(P.exportCsv(lsMarks()).split('\r\n').length === 10, 'CSV 行数 = 9 + 表头');
+
+  console.log('\n批量粘贴导入');
+  $('btnImport').click();
+  await sleep(120);
+  $('tabImportBulk').click();
+  await sleep(120);
+  $('bulkText').value = '看下这个 https://example.com/a?utm_source=wx\nfoo.com/b\n再看 www.bar.com/c';
+  $('btnParseBulk').click();
+  await sleep(300);
+  $('btnDoImport').click();
+  await sleep(400);
+  check(lsMarks().length === 12, '批量导入后共 12 条（根视图仅渲染未归类项）', '实际 ' + lsMarks().length);
+
+  console.log('\n批量粘贴：预览不联网，导入后后台补标题');
+  const titleFetchLog = [];
+  win.fetch = function (u) {
+    titleFetchLog.push(String(u));
+    return new Promise(function (resolve) {
+      setTimeout(function () {
+        resolve({
+          ok: true,
+          text: function () {
+            return Promise.resolve(JSON.stringify({ status: 'success', data: { title: '后台抓到的标题' } }));
+          }
+        });
+      }, 300);
+    });
+  };
+  const beforePreview = titleFetchLog.length;
+  await sleep(900); // 等上一轮导入的后台补标题任务收尾，避免误记
+  const previewBase = titleFetchLog.length;
+  $('btnImport').click();
+  await sleep(120);
+  $('tabImportBulk').click();
+  await sleep(120);
+  $('bulkText').value = 'https://bg1.example.com/p\nhttps://bg2.example.com/q';
+  $('btnParseBulk').click();
+  await sleep(250);
+  check(
+    titleFetchLog.length === previewBase,
+    '预览阶段不联网抓标题（导入不被打断）',
+    '这一步新增 ' + (titleFetchLog.length - previewBase) + ' 次请求'
+  );
+  check($('btnDoImport').disabled === false, '解析完立刻就能导入，不等抓标题');
+  check(
+    /2 条暂无标题，导入后会后台自动补全/.test($('importProgress').textContent),
+    '预览提示哪些条目会后台补标题',
+    $('importProgress').textContent
+  );
+  check(/bg1\.example\.com/.test($('previewBox').innerHTML), '预览里先用域名兜底标题占位');
+  $('btnDoImport').click();
+  await sleep(300);
+  const importedNow = lsMarks().filter(function (b) {
+    return /bg[12]\.example\.com/.test(b.url);
+  });
+  check(importedNow.length === 2, '导入瞬间就落库 2 条', '实际 ' + importedNow.length);
+  check(
+    importedNow.every(function (b) {
+      return b.title === U.titleFromUrl(b.url);
+    }),
+    '导入瞬间用的是域名兜底标题',
+    importedNow.map(function (b) { return b.title; }).join(' | ')
+  );
+  const bgImported = await until(function () {
+    const list = lsMarks().filter(function (b) {
+      return /bg[12]\.example\.com/.test(b.url);
+    });
+    return list.length === 2 && list.every(function (b) { return b.title === '后台抓到的标题'; });
+  }, 15000);
+  check(bgImported, '导入后后台把兜底标题换成网页真实标题');
+  check(
+    titleFetchLog
+      .slice(previewBase)
+      .some(function (u) {
+        return /microlink/.test(u);
+      }),
+    '抓标题优先走 microlink',
+    titleFetchLog.slice(previewBase, previewBase + 3).join(' | ')
+  );
+
+  console.log('\n手动添加：先落库域名兜底，标题后台补');
+  check(q('#btnFetchTitle').length === 0, '添加弹窗已移除「⟳ 抓标题」按钮');
+  let addFetch = 0;
+  // 故意慢 400ms：这样才能观察「先落库、后补标题」两个阶段确实分开
+  win.fetch = function () {
+    addFetch++;
+    return new Promise(function (resolve) {
+      setTimeout(function () {
+        resolve({
+          ok: true,
+          text: function () {
+            return Promise.resolve(JSON.stringify({ status: 'success', data: { title: 'Example 网页真标题' } }));
+          }
+        });
+      }, 400);
+    });
+  };
+  $('btnAdd').click();
+  await sleep(150);
+  $('editUrl').value = 'https://example.com/deep/page';
+  $('editName').value = '';
+  $('btnSaveEdit').click();
+  await sleep(200);
+  const justAdded = lsMarks().find(function (b) {
+    return b.url === 'https://example.com/deep/page';
+  });
+  check(!!justAdded, '保存瞬间就落库，不等抓标题');
+  check(
+    !!justAdded && justAdded.title === U.titleFromUrl(justAdded.url),
+    '落库时用的是域名兜底标题',
+    '实际 ' + (justAdded && justAdded.title)
+  );
+  check($('maskEdit').classList.contains('show') === false, '弹窗立即关闭，不阻塞界面');
+  const bgDone = await until(function () {
+    const b = lsMarks().find(function (x) {
+      return x.url === 'https://example.com/deep/page';
+    });
+    return b && b.title === 'Example 网页真标题';
+  }, 15000);
+  check(bgDone, '后台抓到标题后自动更新落库');
+  check(addFetch > 0, '后台确实发起了抓取', addFetch + ' 次');
+
+  console.log('\n手动添加：抓不到标题时保持域名兜底不变');
+  win.fetch = function () {
+    return Promise.reject(new Error('offline'));
+  };
+  $('btnAdd').click();
+  await sleep(150);
+  $('editUrl').value = 'https://fallback.example.org/some-page';
+  $('editName').value = '';
+  $('btnSaveEdit').click();
+  await sleep(1200);
+  const fb = lsMarks().find(function (b) {
+    return b.url === 'https://fallback.example.org/some-page';
+  });
+  check(!!fb && fb.title === U.titleFromUrl(fb.url), '抓不到时保持「域名 / 路径」兜底', '实际 ' + (fb && fb.title));
+
+  console.log('\n手动添加：用户手填的标题不被后台覆盖');
+  win.fetch = function () {
+    return Promise.resolve({
+      ok: true,
+      text: function () {
+        return Promise.resolve(JSON.stringify({ status: 'success', data: { title: '不该出现的标题' } }));
+      }
+    });
+  };
+  $('btnAdd').click();
+  await sleep(150);
+  $('editUrl').value = 'https://manual.example.com/x';
+  $('editName').value = '我自己写的标题';
+  $('btnSaveEdit').click();
+  await sleep(1000);
+  const manual = lsMarks().find(function (b) {
+    return b.url === 'https://manual.example.com/x';
+  });
+  check(!!manual && manual.title === '我自己写的标题', '手填标题原样保留', '实际 ' + (manual && manual.title));
+
+  console.log('\n访问书签：静默刷新标题，抓不到则保持原样');
+  const visitUrl = 'https://bg1.example.com/p';
+  let visitFetch = 0;
+  win.fetch = function () {
+    visitFetch++;
+    return new Promise(function (resolve) {
+      setTimeout(function () {
+        resolve({
+          ok: true,
+          text: function () {
+            return Promise.resolve(JSON.stringify({ status: 'success', data: { title: '页面改了新标题' } }));
+          }
+        });
+      }, 300);
+    });
+  };
+  const visitItem = itemByUrl(visitUrl);
+  check(visitItem !== null, '找到待访问的书签卡片');
+  visitItem.querySelector('[data-act="visit"]').click();
+  await sleep(200);
+  check(visitFetch > 0, '点击书签会触发后台重新抓标题', visitFetch + ' 次');
+  const visitUpdated = await until(function () {
+    const b = lsMarks().find(function (x) {
+      return x.url === visitUrl;
+    });
+    return b && b.title === '页面改了新标题';
+  }, 15000);
+  check(visitUpdated, '页面标题变了就跟着更新');
+  check(!$('maskEdit').classList.contains('show'), '刷新标题不会弹出编辑框');
+
+  win.fetch = function () {
+    return Promise.reject(new Error('offline'));
+  };
+  itemByUrl(visitUrl).querySelector('[data-act="visit"]').click();
+  await sleep(1500);
+  const afterFail = lsMarks().find(function (b) {
+    return b.url === visitUrl;
+  });
+  check(
+    afterFail && afterFail.title === '页面改了新标题',
+    '抓不到标题时保持原来的名字',
+    '实际 ' + (afterFail && afterFail.title)
+  );
+
+  console.log('\n设置面板：可批量补抓缺失标题');
+  $('btnMore').click();
+  await sleep(150);
+  var setItem2 = Array.prototype.find.call(q('#moreMenu div'), function (d) {
+    return d.getAttribute('data-k') === 'settings';
+  });
+  setItem2.click();
+  await sleep(250);
+  check(!!$('settingsBody').querySelector('[data-s="refetch"]'), '设置面板含「重新抓取缺失标题」按钮');
+  $('maskSettings').querySelector('[data-close="maskSettings"]').click();
+  await sleep(150);
+
+  console.log('\n最终检查');
+  check(errors.length === 0, '全流程无 JS 报错', errors.join(' | '));
+
+  console.log('\n' + '-'.repeat(46));
+  console.log(fail === 0 ? `冒烟全部通过：${pass} 项` : `通过 ${pass} 项，失败 ${fail} 项`);
+  dom.window.close();
+  process.exit(fail === 0 ? 0 : 1);
+})().catch(function (e) {
+  console.error('\n冒烟测试异常：', e);
+  process.exit(1);
+});
