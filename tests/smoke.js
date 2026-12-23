@@ -419,14 +419,15 @@ async function until(fn, ms) {
 
   console.log('\n批量粘贴：预览不联网，导入后后台补标题');
   const titleFetchLog = [];
-  win.fetch = function (u) {
-    titleFetchLog.push(String(u));
+  win.fetch = function (u, opts) {
+    titleFetchLog.push({ url: String(u), opts: opts || {} });
     return new Promise(function (resolve) {
       setTimeout(function () {
         resolve({
           ok: true,
+          status: 200,
           text: function () {
-            return Promise.resolve(JSON.stringify({ status: 'success', data: { title: '后台抓到的标题' } }));
+            return Promise.resolve(JSON.stringify({ status: 200, error_code: 0, data: { title: '后台抓到的标题' } }));
           }
         });
       }, 300);
@@ -474,28 +475,46 @@ async function until(fn, ms) {
     return list.length === 2 && list.every(function (b) { return b.title === '后台抓到的标题'; });
   }, 15000);
   check(bgImported, '导入后后台把兜底标题换成网页真实标题');
+  const bgGogoCalls = titleFetchLog.slice(previewBase).filter(function (c) {
+    return c.url.indexOf('https://service.gogoing.work/api/bookmark/analysis') === 0;
+  });
+  check(bgGogoCalls.length > 0, '抓标题优先走 gogoing 远程解析接口', titleFetchLog.slice(previewBase, previewBase + 4).map(function (c) { return c.url; }).join(' | '));
   check(
-    titleFetchLog
-      .slice(previewBase)
-      .some(function (u) {
-        return /microlink/.test(u);
-      }),
-    '抓标题优先走 microlink',
-    titleFetchLog.slice(previewBase, previewBase + 3).join(' | ')
+    bgGogoCalls.length > 0 &&
+      bgGogoCalls[0].opts.method === 'POST' &&
+      JSON.parse(bgGogoCalls[0].opts.body).url === 'https://bg1.example.com/p',
+    '后台抓取以 POST 发送 { url: 目标网址 }',
+    bgGogoCalls[0] ? bgGogoCalls[0].opts.body : ''
+  );
+  const bgHeaders = (bgGogoCalls[0] && bgGogoCalls[0].opts.headers) || {};
+  check(
+    /^\d{10}$/.test(String(bgHeaders.timestamp)) &&
+      bgHeaders.version === '1.2.20' &&
+      bgHeaders.sign === U.md5('D8PtfV1Lx1B3m9Yf2HdXjRIiMGIfOXik' + bgHeaders.timestamp) &&
+      bgHeaders['content-type'] === 'application/json;charset=UTF-8',
+    '请求头带 timestamp / version / sign（签名正确）与 content-type',
+    JSON.stringify(bgHeaders)
+  );
+  check(
+    bgGogoCalls.length > 0 &&
+      /[?&]_=\d+/.test(bgGogoCalls[0].url) &&
+      bgGogoCalls[0].opts.cache === 'no-store',
+    '后台抓取同样带防缓存参数与 no-store'
   );
 
   console.log('\n手动添加：先落库域名兜底，标题后台补');
   check(q('#btnFetchTitle').length === 0, '添加弹窗已移除「⟳ 抓标题」按钮');
   let addFetch = 0;
   // 故意慢 400ms：这样才能观察「先落库、后补标题」两个阶段确实分开
-  win.fetch = function () {
-    addFetch++;
+  win.fetch = function (u, opts) {
+    if (String(u).indexOf('https://service.gogoing.work/api/bookmark/analysis') === 0) addFetch++;
     return new Promise(function (resolve) {
       setTimeout(function () {
         resolve({
           ok: true,
+          status: 200,
           text: function () {
-            return Promise.resolve(JSON.stringify({ status: 'success', data: { title: 'Example 网页真标题' } }));
+            return Promise.resolve(JSON.stringify({ status: 200, error_code: 0, data: { title: 'Example 网页真标题' } }));
           }
         });
       }, 400);
@@ -524,7 +543,7 @@ async function until(fn, ms) {
     return b && b.title === 'Example 网页真标题';
   }, 15000);
   check(bgDone, '后台抓到标题后自动更新落库');
-  check(addFetch > 0, '后台确实发起了抓取', addFetch + ' 次');
+  check(addFetch > 0, '后台确实发起了远程接口抓取', addFetch + ' 次');
 
   console.log('\n手动添加：抓不到标题时保持域名兜底不变');
   win.fetch = function () {
@@ -545,8 +564,9 @@ async function until(fn, ms) {
   win.fetch = function () {
     return Promise.resolve({
       ok: true,
+      status: 200,
       text: function () {
-        return Promise.resolve(JSON.stringify({ status: 'success', data: { title: '不该出现的标题' } }));
+        return Promise.resolve(JSON.stringify({ status: 200, error_code: 0, data: { title: '不该出现的标题' } }));
       }
     });
   };
@@ -564,14 +584,15 @@ async function until(fn, ms) {
   console.log('\n访问书签：静默刷新标题，抓不到则保持原样');
   const visitUrl = 'https://bg1.example.com/p';
   let visitFetch = 0;
-  win.fetch = function () {
-    visitFetch++;
+  win.fetch = function (u) {
+    if (String(u).indexOf('https://service.gogoing.work/api/bookmark/analysis') === 0) visitFetch++;
     return new Promise(function (resolve) {
       setTimeout(function () {
         resolve({
           ok: true,
+          status: 200,
           text: function () {
-            return Promise.resolve(JSON.stringify({ status: 'success', data: { title: '页面改了新标题' } }));
+            return Promise.resolve(JSON.stringify({ status: 200, error_code: 0, data: { title: '页面改了新标题' } }));
           }
         });
       }, 300);
@@ -605,57 +626,66 @@ async function until(fn, ms) {
     '实际 ' + (afterFail && afterFail.title)
   );
 
-  console.log('\n访问书签：每次都重新读取最新标题（本地标题服务）');
-  win.__BM_TITLE_API__ = '/api/title';
-  const localCalls = [];
-  let localTitle = '本地标题 V1';
+  console.log('\n访问书签：每次都重新读取最新标题（gogoing 远程解析接口）');
+  const remoteCalls = [];
+  let remoteTitle = '远程接口标题 V1';
   win.fetch = function (u, opts) {
-    localCalls.push({ url: String(u), opts: opts || {} });
+    remoteCalls.push({ url: String(u), opts: opts || {} });
     return Promise.resolve({
       ok: true,
+      status: 200,
       text: function () {
-        return Promise.resolve(JSON.stringify({ title: localTitle }));
+        return Promise.resolve(JSON.stringify({ status: 200, error_code: 0, data: { title: remoteTitle } }));
       }
     });
   };
+  const isGogoCall = function (c) {
+    return c.url.indexOf('https://service.gogoing.work/api/bookmark/analysis') === 0;
+  };
   itemByUrl(visitUrl).querySelector('[data-act="visit"]').click();
-  const firstLocal = await until(function () {
+  const firstRemote = await until(function () {
     const b = lsMarks().find(function (x) {
       return x.url === visitUrl;
     });
-    return b && b.title === '本地标题 V1';
+    return b && b.title === '远程接口标题 V1';
   }, 8000);
-  check(firstLocal, '本地 /api/title 优先：第一次点击取回最新标题');
+  check(firstRemote, '远程解析接口优先：第一次点击取回最新标题');
+  const firstGogo = remoteCalls.filter(isGogoCall)[0];
+  check(!!firstGogo, '请求发往 https://service.gogoing.work/api/bookmark/analysis', remoteCalls.map(function (x) { return x.url; }).join(' | '));
+  check(firstGogo && /[?&]_=\d+/.test(firstGogo.url), '请求带时间戳防缓存');
+  check(firstGogo && firstGogo.opts.cache === 'no-store', "fetch 使用 cache: 'no-store'");
+  check(firstGogo && firstGogo.opts.method === 'POST', '使用 POST 请求');
+  const rh = (firstGogo && firstGogo.opts.headers) || {};
+  check(/^\d{10}$/.test(String(rh.timestamp)), '请求头 timestamp 为 10 位秒级时间戳', String(rh.timestamp));
+  check(rh.version === '1.2.20', '请求头 version 为 1.2.20', String(rh.version));
   check(
-    localCalls.length > 0 && localCalls[0].url.indexOf('/api/title?url=' + encodeURIComponent(visitUrl)) > -1,
-    '请求发往本地 /api/title 并带上目标网址',
-    localCalls.map(function (x) { return x.url; }).join(' | ')
+    rh.sign === U.md5('D8PtfV1Lx1B3m9Yf2HdXjRIiMGIfOXik' + rh.timestamp),
+    '请求头 sign = md5(securityKey + timestamp)',
+    String(rh.sign)
   );
-  check(localCalls.length > 0 && /[?&]_=\d+/.test(localCalls[0].url), '请求带时间戳防缓存');
+  check(rh['content-type'] === 'application/json;charset=UTF-8', '请求头 content-type 正确');
+  check(firstGogo && JSON.parse(firstGogo.opts.body).url === visitUrl, '请求 body 为 { url: 目标网址 }');
   check(
-    localCalls.length > 0 && localCalls[0].opts && localCalls[0].opts.cache === 'no-store',
-    "fetch 使用 cache: 'no-store'"
-  );
-  check(
-    !localCalls.some(function (x) {
+    !remoteCalls.some(function (x) {
       return /microlink|allorigins|codetabs|cors\.lol/.test(x.url);
     }),
-    '本地服务成功时不再请求公共代理'
+    '远程接口成功时不再请求后续兜底代理'
   );
 
-  localTitle = '本地标题 V2';
-  const localCountBefore = localCalls.length;
+  remoteTitle = '远程接口标题 V2';
+  const remoteCountBefore = remoteCalls.filter(isGogoCall).length;
   itemByUrl(visitUrl).querySelector('[data-act="visit"]').click();
-  const secondLocal = await until(function () {
+  const secondRemote = await until(function () {
     const b = lsMarks().find(function (x) {
       return x.url === visitUrl;
     });
-    return b && b.title === '本地标题 V2';
+    return b && b.title === '远程接口标题 V2';
   }, 8000);
-  check(secondLocal, '再次点击同一书签会重新请求并更新为最新标题');
-  check(localCalls.length > localCountBefore, '每次点击都真的发起新请求（不复用上次结果）');
+  check(secondRemote, '再次点击同一书签会重新请求并更新为最新标题');
+  const gogoAfter = remoteCalls.filter(isGogoCall);
+  check(gogoAfter.length > remoteCountBefore, '每次点击都真的发起新请求（不复用上次结果）');
   check(
-    localCalls.length > 1 && localCalls[localCalls.length - 1].url !== localCalls[localCalls.length - 2].url,
+    gogoAfter.length > 1 && gogoAfter[gogoAfter.length - 1].url !== gogoAfter[gogoAfter.length - 2].url,
     '连续两次请求的防缓存参数不同'
   );
 
@@ -675,25 +705,29 @@ async function until(fn, ms) {
   check(manualAfterVisit && manualAfterVisit.title === '我自己写的标题', '访问时手填标题保持不变');
   check(manualVisitFetch === 0, '手填标题的书签不会发起标题抓取', manualVisitFetch + ' 次');
 
-  console.log('\n抖音：本地服务 / 无效标题过滤与代理降级');
-  const douyinCalls = [];
-  win.fetch = function (u) {
-    const url = String(u);
-    douyinCalls.push(url);
-    let body = '';
-    if (url.indexOf('/api/title') > -1) {
-      body = JSON.stringify({ title: 'www.douyin.com' }); // 模拟无效标题
-    } else if (url.indexOf('microlink') > -1) {
-      body = JSON.stringify({ status: 'success', data: { title: 'www.douyin.com' } });
-    } else if (url.indexOf('allorigins') > -1) {
-      body = '<!doctype html><html><head><title>抖音-记录美好生活</title></head></html>';
-    } else {
-      body = '<html><head><title>不该用到的兜底代理</title></head></html>';
-    }
+  console.log('\n抖音：gogoing 远程接口直接拿到真实标题并归一化');
+  const douyinCallsA = [];
+  win.fetch = function (u, opts) {
+    douyinCallsA.push({ url: String(u), opts: opts || {} });
     return Promise.resolve({
       ok: true,
+      status: 200,
       text: function () {
-        return Promise.resolve(body);
+        return Promise.resolve(
+          JSON.stringify({
+            status: 200,
+            error_code: 0,
+            type: 'object',
+            data: {
+              unique: '8d3f600104acca70a9392d7561ade6be',
+              title: '【抖音】记录美好生活',
+              url: 'https://www.douyin.com/',
+              icon: 'https://cdn.gogoing.work/bookmark/www.douyin.com.png',
+              desc: '抖音短视频-记录美好生活的视频平台'
+            },
+            body: { url: 'https://www.douyin.com/' }
+          })
+        );
       }
     });
   };
@@ -708,24 +742,69 @@ async function until(fn, ms) {
     });
     return b && b.title === '抖音-记录美好生活';
   }, 15000);
-  check(douyinFixed, '抖音书签拿到真实标题「抖音-记录美好生活」');
+  check(douyinFixed, '抖音书签拿到真实标题「抖音-记录美好生活」（接口返回「【抖音】记录美好生活」归一化而来）');
+  const douyinGogoA = douyinCallsA.filter(isGogoCall);
   check(
-    douyinCalls.some(function (u) { return u.indexOf('/api/title') > -1; }),
-    '先请求本地标题服务'
+    douyinGogoA.length === 1 && douyinGogoA[0].opts.method === 'POST',
+    '只调用一次 gogoing 远程解析接口，不触发兜底代理',
+    douyinCallsA.map(function (c) { return c.url; }).join(' | ')
   );
   check(
-    douyinCalls.some(function (u) { return u.indexOf('microlink') > -1; }),
-    '本地返回无效标题（www.douyin.com）后回退 microlink'
+    douyinGogoA.length > 0 && JSON.parse(douyinGogoA[0].opts.body).url === 'https://www.douyin.com/',
+    '抖音请求 body 带目标网址'
   );
   check(
-    douyinCalls.some(function (u) { return u.indexOf('allorigins') > -1; }),
-    'microlink 只返回域名时继续回退代理'
+    !douyinCallsA.some(function (c) {
+      return /microlink|allorigins|codetabs|cors\.lol/.test(c.url);
+    }),
+    '远程接口成功时不会触发任何兜底代理'
   );
+
+  console.log('\n抖音：远程接口无有效标题时过滤并逐级降级');
+  const douyinCalls = [];
+  win.fetch = function (u) {
+    const url = String(u);
+    douyinCalls.push(url);
+    let body = '';
+    if (url.indexOf('service.gogoing.work') > -1) {
+      body = JSON.stringify({ status: 200, error_code: 0, data: { title: 'www.douyin.com' } }); // 模拟接口返回无效标题
+    } else if (url.indexOf('microlink') > -1) {
+      body = JSON.stringify({ status: 'success', data: { title: 'www.douyin.com' } });
+    } else if (url.indexOf('allorigins') > -1) {
+      body = '<!doctype html><html><head><title>【抖音】记录美好生活</title></head></html>';
+    } else {
+      body = '<html><head><title>不该用到的兜底代理</title></head></html>';
+    }
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      text: function () {
+        return Promise.resolve(body);
+      }
+    });
+  };
+  $('btnAdd').click();
+  await sleep(150);
+  $('editUrl').value = 'https://www.douyin.com/video/123';
+  $('editName').value = '';
+  $('btnSaveEdit').click();
+  const douyinFallbackFixed = await until(function () {
+    const b = lsMarks().find(function (x) {
+      return x.url === 'https://www.douyin.com/video/123';
+    });
+    return b && b.title === '抖音-记录美好生活';
+  }, 15000);
+  check(douyinFallbackFixed, '接口只返回域名时逐级降级，最终拿到真实标题「抖音-记录美好生活」');
+  const gogoIdx = douyinCalls.findIndex(function (u) { return u.indexOf('service.gogoing.work') > -1; });
+  const microIdx = douyinCalls.findIndex(function (u) { return u.indexOf('microlink') > -1; });
+  const allIdx = douyinCalls.findIndex(function (u) { return u.indexOf('allorigins') > -1; });
+  check(gogoIdx > -1, '先请求 gogoing 远程解析接口');
+  check(microIdx > gogoIdx, '接口返回无效标题（www.douyin.com）后回退 microlink');
+  check(allIdx > microIdx, 'microlink 只返回域名时继续回退 allorigins');
   check(
     !douyinCalls.some(function (u) { return /codetabs|cors\.lol/.test(u); }),
     '拿到真实标题后不再请求后续代理'
   );
-  delete win.__BM_TITLE_API__;
 
   console.log('\n设置面板：可批量补抓缺失标题');
   $('btnMore').click();
@@ -739,11 +818,155 @@ async function until(fn, ms) {
   $('maskSettings').querySelector('[data-close="maskSettings"]').click();
   await sleep(150);
 
+  console.log('\nfile:// 直接打开：无需本地服务，标题直连 gogoing 远程接口');
+  const fileCalls = [];
+  const fileDom = new JSDOM(html, {
+    url: 'file:///D:/file/bookmark/index.html',
+    runScripts: 'dangerously',
+    pretendToBeVisual: true,
+    virtualConsole: vc,
+    beforeParse: function (w) {
+      const data = Object.create(null);
+      Object.defineProperty(w, 'localStorage', {
+        configurable: true,
+        value: {
+          getItem: function (k) {
+            return Object.prototype.hasOwnProperty.call(data, k) ? data[k] : null;
+          },
+          setItem: function (k, v) {
+            data[k] = String(v);
+          },
+          removeItem: function (k) {
+            delete data[k];
+          },
+          clear: function () {
+            Object.keys(data).forEach(function (k) {
+              delete data[k];
+            });
+          }
+        }
+      });
+      w.confirm = function () {
+        return true;
+      };
+      w.fetch = function (u, opts) {
+        const url = String(u);
+        fileCalls.push({ url: url, opts: opts || {} });
+        if (url.indexOf('https://service.gogoing.work/api/bookmark/analysis') === 0) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            text: function () {
+              return Promise.resolve(
+                JSON.stringify({
+                  status: 200,
+                  error_code: 0,
+                  type: 'object',
+                  data: { title: '【抖音】记录美好生活', url: 'https://www.douyin.com/' }
+                })
+              );
+            }
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          text: function () {
+            return Promise.resolve('');
+          }
+        });
+      };
+    }
+  });
+  const fileWin = fileDom.window;
+  const fileDoc = fileWin.document;
+  fileWin.addEventListener('error', function (e) {
+    errors.push('file window.onerror: ' + (e.message || e));
+  });
+  if (!fileWin.URL.createObjectURL) {
+    fileWin.URL.createObjectURL = function () {
+      return 'blob:stub';
+    };
+    fileWin.URL.revokeObjectURL = function () {};
+  }
+  ['util.js', 'store.js', 'parser.js', 'app.js'].forEach(function (f) {
+    const s = fileDoc.createElement('script');
+    s.textContent = fs.readFileSync(path.join(root, 'assets', 'js', f), 'utf8');
+    fileDoc.body.appendChild(s);
+  });
+  await sleep(350);
+
+  check(fileWin.location.protocol === 'file:' && fileWin.location.origin === 'null', 'file:// 页面 origin 为 null');
+  check(!fileDoc.getElementById('serviceNotice'), '页面没有本地服务提示条 / 重试按钮');
+  check(!fileDoc.getElementById('btnRetryService'), '页面没有「重新检测」按钮');
+  check(
+    !fileCalls.some(function (c) {
+      return /127\.0\.0\.1|localhost|\/api\/title|\/api\/health|start\.bat/.test(c.url);
+    }),
+    'file:// 打开不会探测或请求任何本地服务',
+    fileCalls.map(function (c) { return c.url; }).join(' | ')
+  );
+
+  fileDoc.getElementById('btnAdd').click();
+  await sleep(150);
+  fileDoc.getElementById('editUrl').value = 'https://www.douyin.com/';
+  fileDoc.getElementById('editName').value = '';
+  fileDoc.getElementById('btnSaveEdit').click();
+  const fileDouyin = await until(function () {
+    return JSON.parse(fileWin.localStorage.getItem('bookmark-manager:v1') || '[]').some(function (b) {
+      return b.url === 'https://www.douyin.com/' && b.title === '抖音-记录美好生活';
+    });
+  }, 8000);
+  check(fileDouyin, 'file:// 下保存抖音书签后通过远程接口更新为真实标题「抖音-记录美好生活」');
+
+  const fileIsGogo = function (c) {
+    return c.url.indexOf('https://service.gogoing.work/api/bookmark/analysis') === 0;
+  };
+  const fileTitleCalls = fileCalls.filter(fileIsGogo);
+  check(
+    fileTitleCalls.length > 0,
+    'file:// 下标题请求发往绝对地址 https://service.gogoing.work/api/bookmark/analysis',
+    fileCalls.map(function (c) { return c.url; }).join(' | ')
+  );
+  check(
+    fileTitleCalls.length > 0 &&
+      fileTitleCalls[0].opts.method === 'POST' &&
+      JSON.parse(fileTitleCalls[0].opts.body).url === 'https://www.douyin.com/',
+    'file:// 下同样以 POST 发送 { url: 目标网址 }'
+  );
+  const fileHeaders = (fileTitleCalls[0] && fileTitleCalls[0].opts.headers) || {};
+  check(
+    /^\d{10}$/.test(String(fileHeaders.timestamp)) &&
+      fileHeaders.version === '1.2.20' &&
+      fileHeaders.sign === fileWin.BMUtil.md5('D8PtfV1Lx1B3m9Yf2HdXjRIiMGIfOXik' + fileHeaders.timestamp),
+    'file:// 下 timestamp / version / sign 请求头正确'
+  );
+  check(
+    fileTitleCalls.length > 0 &&
+      /[?&]_=\d+/.test(fileTitleCalls[0].url) &&
+      fileTitleCalls[0].opts.cache === 'no-store',
+    'file:// 下同样带时间戳与 no-store'
+  );
+  check(
+    !fileCalls.some(function (c) {
+      return /microlink|allorigins|codetabs|cors\.lol/.test(c.url);
+    }),
+    'file:// 下远程接口成功时不会请求公共代理'
+  );
+
+  const fileTitleCount = fileTitleCalls.length;
+  fileDoc.querySelector('#grid [data-act="visit"]').click();
+  const fileRevisited = await until(function () {
+    return fileCalls.filter(fileIsGogo).length > fileTitleCount;
+  }, 3000);
+  check(fileRevisited, 'file:// 下每次点击书签都会重新请求远程解析接口');
+
   console.log('\n最终检查');
   check(errors.length === 0, '全流程无 JS 报错', errors.join(' | '));
 
   console.log('\n' + '-'.repeat(46));
   console.log(fail === 0 ? `冒烟全部通过：${pass} 项` : `通过 ${pass} 项，失败 ${fail} 项`);
+  fileDom.window.close();
   dom.window.close();
   process.exit(fail === 0 ? 0 : 1);
 })().catch(function (e) {

@@ -2,9 +2,8 @@
   "name": "bookmark-manager",
   "version": "1.0.0",
   "private": true,
-  "description": "纯前端本地书签管理工具，零构建、数据存本地",
+  "description": "纯前端本地书签管理工具，零构建、双击 index.html 即可使用、数据存本地",
   "scripts": {
-    "start": "node server.js",
     "test": "node tests/run-tests.js && node tests/smoke.js",
     "test:unit": "node tests/run-tests.js",
     "test:smoke": "node tests/smoke.js"

@@ -207,7 +207,7 @@
         global.localStorage.setItem(key, JSON.stringify(arr));
       } catch (e) {
         console.warn('[store] localStorage 写入失败', e);
-        throw new Error('本地存储空间不足（localStorage 上限约 5MB），请清理部分书签或改用本地服务方式打开以启用 IndexedDB。');
+        throw new Error('本地存储空间不足（localStorage 上限约 5MB），请清理部分书签或导出备份后删除部分数据。');
       }
     },
     available: function () {

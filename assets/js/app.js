@@ -2127,19 +2127,61 @@
 
   /* ================= 抓网页标题 ================= */
 
-  var TITLE_BUDGET = 10000; // 单条总预算：本地 API + microlink + 所有代理加起来不超过 10 秒
+  var TITLE_BUDGET = 10000; // 单条总预算：远程解析接口 + microlink + 所有代理加起来不超过 10 秒
   var TITLE_TIMEOUT = 6000; // 单次远程请求上限
-  var TITLE_LOCAL_TIMEOUT = 9000; // 本地 /api/title 上限（服务端自身 8 秒预算）
 
   /** 每次请求都带时间戳，配合 cache: 'no-store' 绕开浏览器缓存 */
   function cacheBust(url) {
     return url + (url.indexOf('?') > -1 ? '&' : '?') + '_=' + Date.now() + Math.random().toString(36).slice(2, 6);
   }
 
-  /** 本地 Node 服务地址（由 server.js 注入）；静态部署时为 undefined */
-  function titleApiBase() {
-    var api = global.__BM_TITLE_API__;
-    return typeof api === 'string' && api ? api : '';
+  /**
+   * gogoing.work 同款远程解析接口：纯前端直连，无需任何本地服务。
+   * 请求头 timestamp / version / sign，请求体 { url }，通常 100~300ms 返回 data.title。
+   */
+  function fetchGogoingTitle(target, timeoutMs) {
+    var ts = String(Math.floor(Date.now() / 1000));
+    var ctrl = typeof global.AbortController === 'function' ? new global.AbortController() : null;
+    return new Promise(function (resolve) {
+      var done = false;
+      var finish = function (t) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(t);
+      };
+      var timer = setTimeout(function () {
+        if (ctrl) {
+          try {
+            ctrl.abort();
+          } catch (e) {
+            /* 忽略 */
+          }
+        }
+        finish(null);
+      }, timeoutMs);
+      try {
+        fetch(cacheBust(U.GOGOING_API), {
+          method: 'POST',
+          headers: U.gogoingHeaders(ts),
+          body: JSON.stringify({ url: target }),
+          cache: 'no-store',
+          signal: ctrl ? ctrl.signal : undefined
+        })
+          .then(function (r) {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return typeof r.json === 'function' ? r.json() : r.text().then(JSON.parse);
+          })
+          .then(function (j) {
+            finish(U.titleFromGogoing(j, target));
+          })
+          .catch(function () {
+            finish(null);
+          });
+      } catch (e) {
+        finish(null);
+      }
+    });
   }
 
   /** 元数据接口：自带缓存，多数站点几百毫秒返回。注意不能加 meta=false，会把 title 一起删掉 */
@@ -2237,7 +2279,7 @@
       var j = JSON.parse(text);
       var t = j && j.data && j.data.title;
       if (!t) return null;
-      return U.normalizeTitle(t, rawUrl);
+      return U.normalizeTitle(U.normalizeKnownTitle(t, rawUrl), rawUrl);
     } catch (e) {
       return null;
     }
@@ -2258,34 +2300,16 @@
     var h1 = /<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(html);
     if (h1 && h1[1]) candidates.push(h1[1].replace(/<[^>]*>/g, ' '));
     for (var k = 0; k < candidates.length; k++) {
-      var t = U.normalizeTitle(decodeEntities(candidates[k]), rawUrl);
+      var t = U.normalizeTitle(U.normalizeKnownTitle(decodeEntities(candidates[k]), rawUrl), rawUrl);
       if (t) return t;
     }
     return null;
   }
 
-  /** 本地 Node 服务的 /api/title：UA 回退与服务端抓取都在那里完成 */
-  function titleFromLocalApi(target, timeoutMs) {
-    var base = titleApiBase();
-    if (!base) return Promise.resolve(null);
-    var url = base + (base.indexOf('?') > -1 ? '&' : '?') + 'url=' + encodeURIComponent(target);
-    return fetchViaTimeout(cacheBust(url), timeoutMs)
-      .then(function (text) {
-        try {
-          var j = JSON.parse(text);
-          return U.normalizeTitle(j && j.title, target);
-        } catch (e) {
-          return null;
-        }
-      })
-      .catch(function () {
-        return null;
-      });
-  }
-
   /**
    * 取网页真实标题。10 秒总预算，超时 / 失败返回 null（调用方保持原名）。
-   * 顺序：本地 /api/title（若由 node server.js 提供）→ microlink → allorigins → codetabs → cors.lol。
+   * 顺序：gogoing 远程解析接口（约 100~300ms，抖音等反爬站点也能取到真实标题）
+   *      → microlink → allorigins → codetabs → cors.lol（HTML 按 <title> → og:title → <h1> 提取）。
    */
   function fetchTitle(rawUrl) {
     var target = U.titleFetchUrl(rawUrl);
@@ -2293,7 +2317,9 @@
     var deadline = Date.now() + TITLE_BUDGET;
 
     var fromRemote = function () {
-      return fetchViaTimeout(cacheBust(TITLE_MICROLINK(target)), Math.min(TITLE_TIMEOUT, budgetLeft(deadline)))
+      var left = Math.min(TITLE_TIMEOUT, budgetLeft(deadline));
+      if (left <= 1) return Promise.resolve(null);
+      return fetchViaTimeout(cacheBust(TITLE_MICROLINK(target)), left)
         .then(function (text) {
           return titleFromMicrolink(text, target);
         })
@@ -2320,9 +2346,7 @@
         });
     };
 
-    if (!titleApiBase()) return fromRemote();
-
-    return titleFromLocalApi(target, Math.min(TITLE_LOCAL_TIMEOUT, budgetLeft(deadline))).then(function (t) {
+    return fetchGogoingTitle(target, Math.min(TITLE_TIMEOUT, budgetLeft(deadline))).then(function (t) {
       if (t) return t;
       if (budgetLeft(deadline) <= 1) return null;
       return fromRemote();
@@ -2350,7 +2374,7 @@
     var updated = [];
     var seq = 0;
     return runPool(targets, 3, function (b) {
-      var wait = seq++ * 350; // 错峰，别把免费代理一次打满
+      var wait = seq++ * 350; // 错峰，避免把远程解析接口 / 免费代理一次打满
       return new Promise(function (resolve) {
         setTimeout(resolve, wait);
       }).then(function () {
@@ -2681,7 +2705,7 @@
         '<div><span class="k">文件夹数量</span><span class="v">' + state.folders.length + ' 个</span></div>' +
         '<div><span class="k">占用空间</span><span class="v">' + U.formatSize(bytes) + '</span></div>' +
         '<div><span class="k">页面地址</span><span class="v" style="font-weight:400;font-size:12px">' +
-        esc(location.protocol === 'file:' ? '本地文件（部分浏览器功能受限，建议用本地服务打开）' : location.origin + location.pathname) +
+        esc(location.protocol === 'file:' ? '本地文件（直接双击 index.html 即可使用，无需启动服务）' : location.origin + location.pathname) +
         '</span></div>' +
         '</div>' +
         '<div class="section-title" style="margin-top:0">数据导出</div>' +
@@ -2698,8 +2722,8 @@
         '</div>' +
         '<div style="font-size:12.5px;color:var(--dim);margin-top:14px;line-height:1.7">' +
         '所有数据都保存在这台电脑的浏览器本地，不会上传到任何服务器。<br />' +
+        '网页标题由纯前端直接向远程解析接口获取（gogoing.work 同款），无需启动任何本地服务；直接双击 <code>index.html</code> 即可使用。<br />' +
         '如果用 <code>file://</code> 直接打开文件，浏览器会禁用 IndexedDB，此时自动降级到 localStorage（上限约 5MB）。<br />' +
-        '数据量大时建议在项目目录执行 <code>node server.js</code> 后访问 <code>http://localhost:8000</code>（自带本地标题抓取服务，抖音等反爬站点也能取到真实标题）。<br />' +
         '快捷键：<code>Ctrl+K</code> 搜索 · <code>Ctrl+A</code> 全选当前列表 · <code>Ctrl+C / X / V</code> 复制 / 剪切 / 粘贴（配合左侧文件夹使用）' +
         '</div>';
       openModal('maskSettings');

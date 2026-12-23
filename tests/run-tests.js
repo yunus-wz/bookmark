@@ -1,19 +1,18 @@
 /**
- * 轻量测试：验证 util（URL 归一化 / 去重 key）与 parser（Netscape 解析 / 导出往返）。
+ * 轻量测试：验证 util（URL 归一化 / 标题校验 / MD5 与远程解析接口签名）、
+ * parser（Netscape 解析 / 导出往返）以及「纯前端、无本地服务」约束。
  * 运行：node tests/run-tests.js
  */
 const fs = require('fs');
-const http = require('http');
 const path = require('path');
 const vm = require('vm');
 const { JSDOM } = require('jsdom');
 
 const root = path.join(__dirname, '..');
-const S = require(path.join(root, 'server.js'));
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { runScripts: 'outside-only' });
 const win = dom.window;
 
-// 把三个前端脚本塞进 jsdom 上下文执行（它们都是挂 window 的 IIFE）
+// 把前端脚本塞进 jsdom 上下文执行（它们都是挂 window 的 IIFE）
 ['util.js', 'store.js', 'parser.js'].forEach(function (f) {
   const code = fs.readFileSync(path.join(root, 'assets', 'js', f), 'utf8');
   vm.runInContext(code, dom.getInternalVMContext());
@@ -41,10 +40,6 @@ function ok(cond, name) {
 function group(name, fn) {
   console.log('\n' + name);
   fn();
-}
-const asyncGroups = [];
-function groupAsync(name, fn) {
-  asyncGroups.push({ name, fn });
 }
 
 /* ---------------- util ---------------- */
@@ -105,63 +100,74 @@ group('标题有效性校验', function () {
   eq(U.normalizeTitle('', 'https://a.com/'), null, '空标题无效');
 });
 
+/* ---------------- 远程解析接口（gogoing.work 同款） ---------------- */
 
-/* ---------------- 本地标题服务 ---------------- */
+group('MD5 与 gogoing 接口签名', function () {
+  eq(U.md5(''), 'd41d8cd98f00b204e9800998ecf8427e', '空串 MD5');
+  eq(U.md5('abc'), '900150983cd24fb0d6963f7d28e17f72', 'abc MD5');
+  eq(U.md5('中文'), 'a7bac2239fcdcb3a067903d8077c4a07', 'UTF-8 中文 MD5');
+  eq(
+    U.gogoingSign('1798006017'),
+    '41a8059c1eed8599499e0009a851151b',
+    '与 gogoing.work 真实抓包的签名一致'
+  );
+  eq(
+    U.gogoingSign('1798006017'),
+    U.md5(U.GOGOING_SECURITY_KEY + '1798006017'),
+    'sign = md5(securityKey + 秒级 timestamp)'
+  );
 
-group('标题服务：HTML 提取与非法地址拦截', function () {
+  const h = U.gogoingHeaders('1798006017');
+  eq(U.GOGOING_API, 'https://service.gogoing.work/api/bookmark/analysis', '远程解析接口地址正确');
+  eq(h['content-type'], 'application/json;charset=UTF-8', '请求头 content-type 正确');
+  eq(h.timestamp, '1798006017', '请求头带秒级 timestamp');
+  eq(h.version, '1.2.20', '请求头 version 与线上一致');
+  eq(h.sign, '41a8059c1eed8599499e0009a851151b', '请求头 sign 正确');
+});
+
+group('gogoing 响应解析与抖音标题归一化', function () {
+  const douyinResp = {
+    status: 200,
+    error_code: 0,
+    type: 'object',
+    data: {
+      unique: '8d3f600104acca70a9392d7561ade6be',
+      title: '【抖音】记录美好生活',
+      url: 'https://www.douyin.com/',
+      icon: 'https://cdn.gogoing.work/bookmark/www.douyin.com.png',
+      desc: '抖音短视频-记录美好生活的视频平台'
+    }
+  };
+  eq(U.titleFromGogoing(douyinResp, 'https://www.douyin.com/'), '抖音-记录美好生活', '抖音接口标题按既定要求归一化');
   eq(
-    S.extractTitle('<html><head><title>抖音-记录美好生活</title></head></html>', 'https://www.douyin.com/'),
-    '抖音-记录美好生活',
-    '提取 <title>'
+    U.titleFromGogoing({ status: 200, error_code: 0, data: { title: 'GitHub' } }, 'https://github.com/'),
+    'GitHub',
+    '其他站点标题原样采用'
   );
   eq(
-    S.extractTitle('<html><head><title>www.douyin.com</title></head></html>', 'https://www.douyin.com/'),
-    null,
-    '标题只是域名时丢弃'
-  );
-  eq(
-    S.extractTitle(
-      '<html><head><title>www.douyin.com</title><meta property="og:title" content="抖音-记录美好生活"></head></html>',
-      'https://www.douyin.com/'
-    ),
-    '抖音-记录美好生活',
-    '<title> 无效时继续尝试 og:title'
-  );
-  eq(
-    S.extractTitle('<meta content="A &amp; B" property="og:title">', 'https://a.com/'),
-    'A & B',
-    'og:title 属性顺序不限且会解码实体'
-  );
-  eq(
-    S.extractTitle('<html><body><h1>Hello <b>World</b></h1></body></html>', 'https://a.com/'),
+    U.titleFromGogoing({ status: 200, error_code: 0, data: { title: '  Hello   World  ' } }, 'https://a.com/'),
     'Hello World',
-    '没有 title / og:title 时回退 <h1>'
+    '标题折叠多余空白'
   );
   eq(
-    S.extractTitle('<title>&#x6296;&#38899; &amp; &#31505;</title>', 'https://a.com/'),
-    '抖音 & 笑',
-    '数字实体与命名实体都能解码'
-  );
-  eq(
-    S.extractTitle('<title>Attention Required! | Cloudflare</title>', 'https://a.com/'),
+    U.titleFromGogoing({ status: 200, error_code: 0, data: { title: 'www.douyin.com' } }, 'https://www.douyin.com/'),
     null,
-    'Cloudflare 拦截页标题判无效'
+    '接口返回域名标题时判无效'
   );
-  eq(S.isUsableTitle('www.douyin.com', 'https://www.douyin.com/'), false, '域名标题无效');
-  eq(S.isUsableTitle('抖音-记录美好生活', 'https://www.douyin.com/'), true, '真实标题有效');
-
-  eq(S.isPrivateIp('127.0.0.1'), true, '拦截 127.0.0.1');
-  eq(S.isPrivateIp('10.1.2.3'), true, '拦截 10/8');
-  eq(S.isPrivateIp('172.20.0.1'), true, '拦截 172.16/12');
-  eq(S.isPrivateIp('192.168.1.1'), true, '拦截 192.168/16');
-  eq(S.isPrivateIp('169.254.169.254'), true, '拦截云元数据地址');
-  eq(S.isPrivateIp('::1'), true, '拦截 IPv6 回环');
-  eq(S.isPrivateIp('::ffff:127.0.0.1'), true, '拦截 IPv4 映射的 IPv6');
-  eq(S.isPrivateIp('8.8.8.8'), false, '公网 IPv4 放行');
-  eq(S.isPrivateIp('2606:4700:4700::1111'), false, '公网 IPv6 放行');
-  eq(S.isBlockedHost('localhost'), true, '拦截 localhost');
-  eq(S.isBlockedHost('foo.local'), true, '拦截 .local');
-  eq(S.isBlockedHost('www.douyin.com'), false, '公网域名放行');
+  eq(
+    U.titleFromGogoing(
+      { status: 200, error_code: 0, data: { title: 'Attention Required! | Cloudflare' } },
+      'https://a.com/'
+    ),
+    null,
+    '接口返回拦截页标题时判无效'
+  );
+  eq(U.titleFromGogoing({ status: 401, error_code: 401, data: false }, 'https://a.com/'), null, '错误响应返回 null');
+  eq(U.titleFromGogoing({ status: 200, error_code: 13, data: { title: 'x' } }, 'https://a.com/'), null, 'error_code 非 0 返回 null');
+  eq(U.titleFromGogoing({ status: 200, error_code: 0, data: {} }, 'https://a.com/'), null, '缺少标题返回 null');
+  eq(U.titleFromGogoing(null, 'https://a.com/'), null, '空响应返回 null');
+  eq(U.normalizeKnownTitle('【抖音】记录美好生活', 'https://www.douyin.com/'), '抖音-记录美好生活', '抖音标题归一化');
+  eq(U.normalizeKnownTitle('【抖音】记录美好生活', 'https://example.com/'), '【抖音】记录美好生活', '非抖音域名不做替换');
 });
 
 /* ---------------- parser ---------------- */
@@ -244,205 +250,32 @@ group('导出格式', function () {
   eq(P.parseBackupJson(JSON.stringify(json)).length, res.bookmarks.length, 'JSON 备份可被重新读回');
 });
 
-/* ---------------- 异步：本地服务实测 ---------------- */
+/* ---------------- 纯前端方案（无本地服务） ---------------- */
 
-function listen(server) {
-  return new Promise(function (resolve) {
-    server.listen(0, '127.0.0.1', function () {
-      resolve(server.address().port);
-    });
-  });
-}
-function closeServer(server) {
-  return new Promise(function (resolve) {
-    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
-    server.close(function () {
-      resolve();
-    });
-  });
-}
+group('纯前端方案：无本地服务依赖', function () {
+  ok(!fs.existsSync(path.join(root, 'server.js')), 'server.js 已删除');
+  ok(!fs.existsSync(path.join(root, 'start.bat')), 'start.bat 已删除');
 
-groupAsync('标题服务：非法地址校验', async function () {
-  let code1 = '';
-  try {
-    await S.assertAllowedUrl('http://127.0.0.1:8000/', false);
-  } catch (e) {
-    code1 = e.code;
-  }
-  eq(code1, 'EBLOCKED', '默认拒绝本机地址（防 SSRF）');
+  const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+  const app = fs.readFileSync(path.join(root, 'assets', 'js', 'app.js'), 'utf8');
+  const css = fs.readFileSync(path.join(root, 'assets', 'css', 'styles.css'), 'utf8');
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 
-  let code2 = '';
-  try {
-    await S.assertAllowedUrl('file:///C:/Windows/win.ini', false);
-  } catch (e) {
-    code2 = e.code;
-  }
-  eq(code2, 'EINVALID', '只允许 http / https');
-
-  const okUrl = await S.assertAllowedUrl('http://8.8.8.8/', false);
-  eq(okUrl.hostname, '8.8.8.8', '公网 IP 地址通过校验（无需 DNS）');
+  ok(
+    !/serviceNotice|serviceNoticeText|btnRetryService|start\.bat/.test(html),
+    'index.html 不再包含本地服务提示条 / 重试按钮 / start.bat 提示'
+  );
+  ok(!/service-notice/.test(css), 'styles.css 不再包含本地服务提示条样式');
+  ok(
+    !/\/api\/title|\/api\/health|__BM_TITLE_API__|127\.0\.0\.1:8000|start\.bat|node server\.js/.test(app),
+    'app.js 不再引用本地标题服务 / 健康检查 / 8000 端口'
+  );
+  ok(/service\.gogoing\.work\/api\/bookmark\/analysis/.test(app) || /GOGOING_API/.test(app), 'app.js 通过 gogoing 远程解析接口获取标题');
+  ok(/POST/.test(app) && /gogoingHeaders/.test(app), 'app.js 以带签名的 POST 请求调用远程解析接口');
+  ok(!pkg.scripts || !pkg.scripts.start, 'package.json 不再提供启动本地服务的脚本');
+  ok(!pkg.dependencies || !Object.keys(pkg.dependencies).length, '运行时仍然零依赖');
 });
 
-groupAsync('标题服务：UA 回退、无效标题过滤、流式取消与超时预算', async function () {
-  const seenUas = [];
-  const stub = http.createServer(function (req, res) {
-    const ua = String(req.headers['user-agent'] || '');
-    seenUas.push(ua);
-    const isSpider = /Baiduspider/i.test(ua);
-    if (req.url === '/stream') {
-      // 模拟大页面：吐出 </title> 后挂住不结束，服务端应立刻取消读取
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.write('<!doctype html><html><head><title>流式读取的标题</title></head><body>');
-      return;
-    }
-    if (req.url === '/stall') {
-      return; // 永不响应
-    }
-    if (isSpider) {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      if (req.url === '/bad') {
-        res.end('<html><head><title>第二 UA 的标题</title></head></html>');
-      } else {
-        res.end('<html><head><title>抖音-记录美好生活</title></head></html>');
-      }
-      return;
-    }
-    // 普通 Chrome UA：模拟抖音，只返回无 <title> 的 JS 挑战页
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    if (req.url === '/bad') {
-      res.end('<html><head><title>127.0.0.1</title></head><body></body></html>');
-    } else {
-      res.end('<html><head><meta charset="UTF-8" /></head><body></body><script>challenge()</script></html>');
-    }
-  });
-  const port = await listen(stub);
-  const base = 'http://127.0.0.1:' + port;
-
-  try {
-    const attempts = [];
-    const title = await S.resolveTitle(base + '/', {
-      allowPrivateHost: true,
-      budget: 5000,
-      perAttemptTimeout: 1500,
-      onAttempt: function (name, t) {
-        attempts.push(name + ':' + (t || '-'));
-      }
-    });
-    eq(title, '抖音-记录美好生活', 'Chrome 拿不到标题时回退 Baiduspider，取到抖音真实标题');
-    eq(attempts, ['chrome:-', 'baiduspider:抖音-记录美好生活'], 'UA 尝试顺序正确');
-    ok(/Chrome/.test(seenUas[0]) && /Baiduspider/.test(seenUas[1]), '请求头按顺序切换 UA');
-
-    const badAttempts = [];
-    const title2 = await S.resolveTitle(base + '/bad', {
-      allowPrivateHost: true,
-      budget: 5000,
-      perAttemptTimeout: 1500,
-      onAttempt: function (name, t) {
-        badAttempts.push(name + ':' + (t || '-'));
-      }
-    });
-    eq(title2, '第二 UA 的标题', '第一个 UA 返回域名标题时被判无效并继续回退');
-    eq(badAttempts, ['chrome:-', 'baiduspider:第二 UA 的标题'], '无效标题被过滤后使用后续 UA 的结果');
-
-    const streamStart = Date.now();
-    const streamTitle = await S.resolveTitle(base + '/stream', {
-      allowPrivateHost: true,
-      budget: 5000,
-      perAttemptTimeout: 3000
-    });
-    const streamElapsed = Date.now() - streamStart;
-    eq(streamTitle, '流式读取的标题', '读到 </title> 就返回');
-    ok(streamElapsed < 1500, '命中 </title> 后取消读取，不等页面结束', '耗时 ' + streamElapsed + 'ms');
-
-    const stallStart = Date.now();
-    const stallTitle = await S.resolveTitle(base + '/stall', {
-      allowPrivateHost: true,
-      budget: 400,
-      perAttemptTimeout: 150,
-      userAgents: ['ua-one', 'ua-two', 'ua-three', 'ua-four']
-    });
-    const stallElapsed = Date.now() - stallStart;
-    eq(stallTitle, null, '目标站完全不响应时返回 null');
-    ok(stallElapsed < 1500, '总耗时受 budget 限制，不会无限等待', '耗时 ' + stallElapsed + 'ms');
-  } finally {
-    await closeServer(stub);
-  }
-});
-
-groupAsync('标题服务：HTTP 接口与静态托管', async function () {
-  const stub = http.createServer(function (req, res) {
-    const ua = String(req.headers['user-agent'] || '');
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    if (/Baiduspider/i.test(ua)) {
-      res.end('<html><head><title>抖音-记录美好生活</title></head></html>');
-    } else {
-      res.end('<html><head></head><body></body><script>challenge()</script></html>');
-    }
-  });
-  const stubPort = await listen(stub);
-  const target = 'http://127.0.0.1:' + stubPort + '/';
-
-  const api = S.createServer({ allowPrivateHost: true, budget: 4000, perAttemptTimeout: 1500 });
-  const apiPort = await listen(api);
-  const apiBase = 'http://127.0.0.1:' + apiPort;
-
-  const blockedServer = S.createServer();
-  const blockedPort = await listen(blockedServer);
-  const blockedBase = 'http://127.0.0.1:' + blockedPort;
-
-  try {
-    const r1 = await fetch(apiBase + '/api/title?url=' + encodeURIComponent(target));
-    const j1 = await r1.json();
-    eq(r1.status, 200, 'GET /api/title 返回 200');
-    eq(j1.title, '抖音-记录美好生活', '接口返回网页真实标题');
-    ok(/no-store/.test(r1.headers.get('cache-control') || ''), '接口响应禁止缓存（no-store）');
-
-    const r2 = await fetch(apiBase + '/api/title?url=' + encodeURIComponent('file:///C:/Windows/win.ini'));
-    eq(r2.status, 400, '非法协议返回 400');
-
-    const r3 = await fetch(apiBase + '/api/title');
-    eq(r3.status, 400, '缺少 url 参数返回 400');
-
-    const r4 = await fetch(blockedBase + '/api/title?url=' + encodeURIComponent(target));
-    const j4 = await r4.json();
-    eq(r4.status, 403, '默认配置拒绝抓取本机 / 内网地址');
-    eq(j4.error, 'blocked_url', '返回 blocked_url 错误码');
-
-    const r5 = await fetch(apiBase + '/api/title?url=' + encodeURIComponent(target), { method: 'POST' });
-    eq(r5.status, 405, '非 GET 请求返回 405');
-
-    const page = await (await fetch(apiBase + '/')).text();
-    ok(page.indexOf('window.__BM_TITLE_API__="/api/title"') > -1, '首页注入了本地标题服务地址');
-    ok(page.indexOf('</head>') > page.indexOf('window.__BM_TITLE_API__'), '注入脚本位于 </head> 之前');
-
-    const js = await fetch(apiBase + '/assets/js/util.js');
-    eq(js.status, 200, '静态资源 /assets/js/util.js 可访问');
-    ok(/javascript/.test(js.headers.get('content-type') || ''), 'JS 文件 Content-Type 正确');
-
-    const r6 = await fetch(apiBase + '/assets/%2e%2e/server.js');
-    eq(r6.status, 404, '禁止路径穿越读取 assets 之外的文件');
-
-    const r7 = await fetch(apiBase + '/server.js');
-    eq(r7.status, 404, '只托管首页与 assets 目录');
-
-    const head = await fetch(apiBase + '/assets/css/styles.css', { method: 'HEAD' });
-    eq(head.status, 200, '静态资源支持 HEAD');
-  } finally {
-    await closeServer(api);
-    await closeServer(blockedServer);
-    await closeServer(stub);
-  }
-});
-
-(async function finish() {
-  for (const g of asyncGroups) {
-    console.log('\n' + g.name);
-    await g.fn();
-  }
-  console.log('\n' + '-'.repeat(46));
-  console.log(fail === 0 ? `全部通过：${pass} 项` : `通过 ${pass} 项，失败 ${fail} 项`);
-  process.exit(fail === 0 ? 0 : 1);
-})().catch(function (e) {
-  console.error('\n测试异常：', e);
-  process.exit(1);
-});
+console.log('\n' + '-'.repeat(46));
+console.log(fail === 0 ? `全部通过：${pass} 项` : `通过 ${pass} 项，失败 ${fail} 项`);
+process.exit(fail === 0 ? 0 : 1);

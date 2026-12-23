@@ -211,6 +211,160 @@
     return U.isUsableTitle(rawTitle, rawUrl) ? U.cleanTitle(rawTitle) : null;
   };
 
+  /* ---------------- 远程标题解析（gogoing.work 同款接口） ---------------- */
+
+  U.GOGOING_API = 'https://service.gogoing.work/api/bookmark/analysis';
+  U.GOGOING_VERSION = '1.2.20';
+  U.GOGOING_SECURITY_KEY = 'D8PtfV1Lx1B3m9Yf2HdXjRIiMGIfOXik';
+
+  var MD5_SHIFTS = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21
+  ];
+  var _md5K = null;
+
+  function md5K() {
+    if (_md5K) return _md5K;
+    _md5K = [];
+    for (var i = 0; i < 64; i++) _md5K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) | 0;
+    return _md5K;
+  }
+
+  function utf8Bytes(str) {
+    var s = String(str);
+    var out = [];
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      if (c < 0x80) {
+        out.push(c);
+      } else if (c < 0x800) {
+        out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+      } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+        var c2 = s.charCodeAt(i + 1);
+        if (c2 >= 0xdc00 && c2 <= 0xdfff) {
+          var cp = 0x10000 + ((c - 0xd800) << 10) + (c2 - 0xdc00);
+          out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+          i++;
+        } else {
+          out.push(0xef, 0xbf, 0xbd);
+        }
+      } else if (c >= 0xd800 && c <= 0xdfff) {
+        out.push(0xef, 0xbf, 0xbd);
+      } else {
+        out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+      }
+    }
+    return out;
+  }
+
+  /** MD5（UTF-8 输入），返回 32 位小写十六进制 */
+  U.md5 = function (str) {
+    var bytes = utf8Bytes(str);
+    var bitLen = bytes.length * 8;
+    bytes.push(0x80);
+    while (bytes.length % 64 !== 56) bytes.push(0);
+    var low = (bitLen % 4294967296) >>> 0;
+    var high = Math.floor(bitLen / 4294967296) >>> 0;
+    for (var i = 0; i < 4; i++) bytes.push((low >>> (i * 8)) & 0xff);
+    for (var j = 0; j < 4; j++) bytes.push((high >>> (j * 8)) & 0xff);
+
+    var a0 = 0x67452301;
+    var b0 = 0xefcdab89 | 0;
+    var c0 = 0x98badcfe | 0;
+    var d0 = 0x10325476;
+    var K = md5K();
+    var M = new Array(16);
+
+    for (var off = 0; off < bytes.length; off += 64) {
+      for (var k = 0; k < 16; k++) {
+        var base = off + k * 4;
+        M[k] = bytes[base] | (bytes[base + 1] << 8) | (bytes[base + 2] << 16) | (bytes[base + 3] << 24);
+      }
+      var A = a0;
+      var B = b0;
+      var C = c0;
+      var D = d0;
+      for (var r = 0; r < 64; r++) {
+        var F, g;
+        if (r < 16) {
+          F = (B & C) | (~B & D);
+          g = r;
+        } else if (r < 32) {
+          F = (D & B) | (~D & C);
+          g = (5 * r + 1) % 16;
+        } else if (r < 48) {
+          F = B ^ C ^ D;
+          g = (3 * r + 5) % 16;
+        } else {
+          F = C ^ (B | ~D);
+          g = (7 * r) % 16;
+        }
+        F = (F + A + K[r] + M[g]) | 0;
+        A = D;
+        D = C;
+        C = B;
+        var s = MD5_SHIFTS[r];
+        B = (B + ((F << s) | (F >>> (32 - s)))) | 0;
+      }
+      a0 = (a0 + A) | 0;
+      b0 = (b0 + B) | 0;
+      c0 = (c0 + C) | 0;
+      d0 = (d0 + D) | 0;
+    }
+
+    var hexLE = function (v) {
+      var out = '';
+      for (var n = 0; n < 4; n++) {
+        var b = (v >>> (n * 8)) & 0xff;
+        out += (b < 16 ? '0' : '') + b.toString(16);
+      }
+      return out;
+    };
+    return hexLE(a0) + hexLE(b0) + hexLE(c0) + hexLE(d0);
+  };
+
+  /** gogoing 接口签名：md5(securityKey + 秒级时间戳) */
+  U.gogoingSign = function (timestamp) {
+    return U.md5(U.GOGOING_SECURITY_KEY + String(timestamp));
+  };
+
+  /** gogoing /api/bookmark/analysis 请求头（无需登录 / Cookie） */
+  U.gogoingHeaders = function (timestamp) {
+    var ts = String(timestamp);
+    return {
+      'content-type': 'application/json;charset=UTF-8',
+      timestamp: ts,
+      version: U.GOGOING_VERSION,
+      sign: U.gogoingSign(ts)
+    };
+  };
+
+  /**
+   * 少量已知标题归一化：接口对抖音返回「【抖音】记录美好生活」，
+   * 按既定要求统一为「抖音-记录美好生活」；其余站点原样保留。
+   */
+  U.normalizeKnownTitle = function (rawTitle, rawUrl) {
+    var t = U.cleanTitle(rawTitle);
+    if (!t) return t;
+    var host = U.hostOf(rawUrl || '');
+    if ((host === 'douyin.com' || /\.douyin\.com$/.test(host)) && t === '【抖音】记录美好生活') {
+      return '抖音-记录美好生活';
+    }
+    return t;
+  };
+
+  /** 解析 gogoing analysis 响应：校验状态与标题有效性，失败返回 null */
+  U.titleFromGogoing = function (resp, rawUrl) {
+    if (!resp || typeof resp !== 'object') return null;
+    if (resp.status !== undefined && Number(resp.status) !== 200) return null;
+    if (resp.error_code !== undefined && Number(resp.error_code) !== 0) return null;
+    var t = resp.data && resp.data.title;
+    if (!t) return null;
+    return U.normalizeTitle(U.normalizeKnownTitle(t, rawUrl), rawUrl);
+  };
+
   U.faviconUrl = function (raw) {
     var host = U.hostOf(raw);
     if (!host) return '';

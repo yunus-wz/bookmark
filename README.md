@@ -1,6 +1,6 @@
 # 书签管理 · Bookmark Manager
 
-零构建的本地书签管理工具：页面为纯前端，数据只保存在本机浏览器，不上传服务器；附带的 `server.js` 只用 Node 内置模块，负责静态托管与网页标题抓取。
+零构建的纯前端书签管理工具：**直接双击 `index.html` 即可使用，不需要启动任何本地服务**。页面和脚本全部是静态文件，书签数据只保存在本机浏览器，不上传服务器；网页标题由前端直接请求远程解析接口自动获取。
 
 支持导入 Chrome / Edge / Firefox 导出的书签文件，用文件夹树重新组织，拖拽归位，全文搜索，自动检测重复链接。
 
@@ -23,34 +23,28 @@
 
 这是本项目的核心行为，按以下规则执行：
 
-1. **标题来源**：按 `<title>` → `og:title` → `<h1>` 顺序取第一个有效标题，失败才用「域名 / 路径」兜底。
-2. **无效标题过滤**：丢弃空标题、纯符号、目标域名本身（如 microlink 对抖音返回的 `www.douyin.com`）以及 Cloudflare / 404 / 502 / 522 / 代理报错页标题。
-3. **添加 / 导入不阻塞**：先用域名兜底立刻落库并关闭弹窗，标题在后台抓取，抓到后自动更新界面。
-4. **打开书签时刷新**：每次点击打开都会重新请求一次最新标题（`cache: 'no-store'` + 时间戳防缓存）；有新标题才更新，抓不到保持原名。
-5. **手填标题不被覆盖**：编辑框里手填的标题会写入 `titleManual` 标记，后台补齐、批量重抓、访问刷新都不会覆盖；清空标题保存即可恢复自动获取。
-6. **10 秒总预算**：单条书签的抓取合计最多 10 秒，超时直接用兜底标题或保持原名，不阻塞任何操作。
-7. **抓取降级链**：本地标题服务 `/api/title`（由 `server.js` 提供）→ `microlink` → `allorigins` → `codetabs` → `cors.lol`；抓取前会去掉 `?query` / `#hash`，避免广告长链导致代理报错。
+1. **标题来源**：优先调用 [gogoing.work](https://gogoing.work/) 同款的远程书签解析接口 `POST https://service.gogoing.work/api/bookmark/analysis`（纯前端跨域直连，通常 100~300ms 返回 `data.title`，抖音首页也能拿到真实标题）；接口不可用或返回无效标题时，依次降级 `microlink` → `allorigins` → `codetabs` → `cors.lol`，对抓回的 HTML 按 `<title>` → `og:title` → `<h1>` 顺序取第一个有效标题；全部失败用「域名 / 路径」兜底。
+2. **接口签名**：请求头带 `content-type: application/json;charset=UTF-8`、`timestamp`（10 位秒级时间戳）、`version`（`1.2.20`）、`sign`（`md5(securityKey + timestamp)`，MD5 在前端用纯 JS 实现），请求体为 `{"url":"目标网址"}`；不依赖登录态或 Cookie。
+3. **无效标题过滤**：丢弃空标题、纯符号、目标域名本身（如 `www.douyin.com`）以及 Cloudflare / 404 / 502 / 522 / 代理报错页标题。
+4. **抖音标题归一化**：接口对抖音返回「【抖音】记录美好生活」，按既定要求统一显示为「抖音-记录美好生活」；其他站点标题原样采用。
+5. **添加 / 导入不阻塞**：先用域名兜底立刻落库并关闭弹窗，标题在后台抓取，抓到后自动更新界面。
+6. **打开书签时刷新**：每次点击打开都会重新请求一次最新标题（`cache: 'no-store'` + 时间戳参数防缓存）；有新标题才更新，抓不到保持原名；用户手填标题（`titleManual`）永远不会被覆盖。
+7. **10 秒总预算**：单条书签的抓取合计最多 10 秒，超时直接用兜底标题或保持原名，不阻塞任何操作。
+8. **精简目标地址**：抓取前会去掉 `?query` / `#hash`，避免广告 / 分享长链导致接口或代理报错。
 
 批量补抓入口：「更多 → 设置 → 重新抓取缺失标题」。
 
 ## 快速开始
 
-```bash
-npm install        # 仅测试需要 jsdom；运行本身零依赖
-npm start          # 等同于 node server.js，默认 http://localhost:8000
-# 换端口：PORT=8001 node server.js
-# 打开 http://localhost:8000
-```
+1. 直接双击项目目录里的 `index.html`，用浏览器打开即可（`file://` 可用）。
+2. 不需要 `npm install`、不需要 `node`、不需要启动本地服务，项目里也没有 `server.js` / `start.bat`。
 
-`server.js` 只使用 Node 内置模块（Node 18+），除托管页面与 `assets/` 外还提供 `GET /api/title?url=...`：
+说明：
 
-- 服务端依次使用 Chrome → Baiduspider → Googlebot 的 User-Agent 抓取。抖音首页对普通浏览器 UA 只返回不含 `<title>` 的 JS 挑战页，而 `Baiduspider` 会返回含 `<title>抖音-记录美好生活</title>` 的页面。
-- 流式读取到 `</title>` 立即取消；单个 UA 上限 3 秒、总计 8 秒预算（前端总预算 10 秒）。
-- 拦截 `localhost`、内网 / 回环 IP（含 DNS 解析结果与每次重定向目标），只监听 `127.0.0.1`。
-- 响应带 `Cache-Control: no-store`；首页由服务端注入 `window.__BM_TITLE_API__ = "/api/title"`，前端自动优先走本地接口，拿不到有效标题再回退公共接口。
-- 书签数据仍然只保存在浏览器本地，服务端不存储任何内容。
-
-也可以执行 `python -m http.server 8000` 或直接双击 `index.html`：页面仍可用，但此时没有 `/api/title`，标题抓取会回退到公共 microlink / CORS 代理，抖音等反爬站点可能拿不到真实标题。`file://` 下浏览器会禁用 IndexedDB，自动降级到 localStorage（约 5MB）。不同打开方式的数据互相独立，切换请用 JSON 备份迁移。
+- 标题接口是 HTTPS 且返回 `Access-Control-Allow-Origin: *`，`file://` 页面（`Origin: null`）可以直接跨域调用。
+- `file://` 下浏览器禁用 IndexedDB，存储自动降级到 localStorage（约 5MB），原有 `file://` 数据继续保留；如果把整个目录放到任意静态托管服务上访问，则使用 IndexedDB。
+- 书签数据只保存在当前浏览器；favicon 仍走原有 `icon.horse` 缓存逻辑。
+- 远程解析接口是第三方非官方接口，与 gogoing.work 共用（限流约 60 次/分钟）；接口变更、限流或网络不可用时自动走公共兜底链，兜底也失败则保持原书名或域名兜底，不影响页面使用。
 
 ## 数据存储
 
@@ -73,21 +67,20 @@ npm start          # 等同于 node server.js，默认 http://localhost:8000
 
 ```
 .
-├── index.html                     页面结构
-├── server.js                      本地静态服务 + /api/title 标题服务（Node 内置模块）
+├── index.html                     页面结构（直接双击打开）
 ├── assets/
 │   ├── favicon.svg                页面图标
 │   ├── css/styles.css             样式
 │   └── js/
-│       ├── util.js                URL 归一化、去重 key、标题兜底与有效性校验
+│       ├── util.js                URL 归一化、去重 key、标题兜底与校验、MD5 / gogoing 签名与响应解析
 │       ├── store.js               IndexedDB + localStorage 存储层
 │       ├── parser.js              书签解析 / 导出
-│       └── app.js                 渲染、交互、标题抓取
+│       └── app.js                 渲染、交互、标题抓取与降级
 ├── samples/bookmarks-example.html 测试用书签样例
 ├── tests/
-│   ├── run-tests.js               工具函数、解析器与本地标题服务单测（106 项）
-│   └── smoke.js                   jsdom 冒烟测试（88 项）
-├── package.json
+│   ├── run-tests.js               工具函数、解析器、接口签名与纯前端约束单测（88 项）
+│   └── smoke.js                   jsdom 冒烟测试（112 项）
+├── package.json                   仅测试需要 jsdom，运行时零依赖
 └── README.md
 ```
 
@@ -96,17 +89,16 @@ npm start          # 等同于 node server.js，默认 http://localhost:8000
 ## 运行测试
 
 ```bash
-npm install
-npm test        # 单元 106 项 + 冒烟 88 项，共 194 项
+npm install     # 仅跑测试需要 jsdom（node_modules 已存在时可跳过）
+npm test        # 单元 88 项 + 冒烟 112 项，共 200 项
 ```
 
-单测覆盖 URL 归一化、标题有效性校验、标题服务 HTML 提取 / UA 回退 / 流式取消 / 超时预算 / 内网地址拦截 / 接口与静态托管；冒烟测试在 jsdom 中真实加载页面，覆盖初始化、搜索、文件夹、拖拽、剪贴板、导入导出、标题后台抓取、访问时每次刷新、手填标题保护以及抖音无效标题降级等链路。
+单测覆盖 URL 归一化、标题有效性校验、MD5 向量、gogoing 签名 / 请求头、接口响应解析与抖音标题归一化，以及「server.js / start.bat 已删除、页面与脚本不再引用本地服务」的静态检查；冒烟测试在 jsdom 中真实加载页面，覆盖初始化、搜索、文件夹、拖拽、剪贴板、导入导出、标题后台抓取、每次访问刷新、手填标题保护、抖音无效标题降级、`file://` 下直连远程接口且不探测本地服务等链路。
 
 ## 已知限制
 
 - 本地应用，没有多设备同步。
-- 用 `node server.js` 启动时，抖音等反爬站点能通过本地 `/api/title` 拿到真实标题；纯静态部署依赖公共接口与 CORS 代理，目标站拦截或代理限流时会保留兜底标题。
-- `/api/title` 只监听本机回环地址，请勿把 `HOST` 改成 `0.0.0.0` 暴露到公网，否则可能被他人当作代理利用。
-- 没有失效链接检测（浏览器跨域限制，需要服务端配合）。
+- 远程解析接口与公共兜底代理均为第三方服务，可能限流、变更或不可用；此时新增 / 导入会保留域名兜底标题，访问时会保持原名，之后可通过「设置 → 重新抓取缺失标题」重试。
+- 没有失效链接检测（浏览器跨域限制）。
 - 列表一次渲染 60 条，滚动到底加载更多；搜索与筛选实时生效。
 - 窗口宽度小于 900px 时隐藏侧边栏，主要面向桌面端。
