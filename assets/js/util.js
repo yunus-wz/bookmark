@@ -151,6 +151,66 @@
     return m[1] + (m[2] || '');
   };
 
+  /* ---------------- 网页标题校验 ---------------- */
+
+  var TITLE_MAX_LEN = 140;
+
+  // 错误页 / 反爬挑战页 / CORS 代理报错页的标题，不能当成网页真实标题
+  var TITLE_BAD_PATTERNS = [
+    /^(?:error\s*)?(?:4\d{2}|5\d{2})(?:\b|$)/i,
+    /^error(?:\s*[|:\-–—].*)?$/i,
+    /^(?:bad gateway|gateway time-?out|service (?:temporarily )?unavailable|internal server error|not found|forbidden|access denied|too many requests|connection timed out|web server is down|origin dns error|page not found|rate limit(?:ed)?|request failed|blocked|unauthorized|method not allowed)\b/i,
+    /^(?:attention required|just a moment|checking your browser|please wait|please stand by|access to this page has been denied|this site can.?t be reached|hmm\.? we can.?t reach this page|site not found|no such app)\b/i,
+    /\|\s*cloudflare\s*$/i,
+    /\b(?:cloudflare ray id|cf-error-details|error code[: ]+5\d\d)\b/i,
+    /\b(?:allorigins|codetabs|cors\.lol|microlink|thingproxy|corsproxy|cors-anywhere|yacdn)\b/i,
+    /\b(?:522|520|521|524)\s*:?\s*connection timed out\b/i,
+    /^(?:出错了|页面不存在|找不到页面|访问受限|请求失败|服务不可用|网关超时|拒绝访问|无法访问)/,
+    /^(?:该页面不存在|你访问的页面不存在)/
+  ];
+
+  /** 折叠空白、去控制字符、截断到最大长度（不做有效性判断） */
+  U.cleanTitle = function (raw) {
+    if (raw === null || raw === undefined) return '';
+    return String(raw)
+      .replace(/[\u0000-\u001f\u007f]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, TITLE_MAX_LEN);
+  };
+
+  /**
+   * 标题是否可用：过滤空值、纯符号、错误页 / 代理页标题，
+   * 以及「标题恰好就是目标域名」这种无效值（如 microlink 对抖音返回 www.douyin.com）。
+   */
+  U.isUsableTitle = function (rawTitle, rawUrl) {
+    var t = U.cleanTitle(rawTitle);
+    if (!t) return false;
+    if (!/[\u4e00-\u9fffA-Za-z0-9\u3040-\u30ff\uac00-\ud7af]/.test(t)) return false;
+    for (var i = 0; i < TITLE_BAD_PATTERNS.length; i++) {
+      if (TITLE_BAD_PATTERNS[i].test(t)) return false;
+    }
+    if (rawUrl) {
+      var host = U.hostOf(rawUrl);
+      if (host) {
+        var key = t
+          .toLowerCase()
+          .replace(/^[a-z][a-z0-9+.-]*:\/\//, '')
+          .replace(/[?#].*$/, '')
+          .replace(/\/+$/, '')
+          .replace(/:\d+$/, '')
+          .replace(/^www\./, '');
+        if (key === host) return false;
+      }
+    }
+    return true;
+  };
+
+  /** 返回清理后的合法标题；无效则返回 null */
+  U.normalizeTitle = function (rawTitle, rawUrl) {
+    return U.isUsableTitle(rawTitle, rawUrl) ? U.cleanTitle(rawTitle) : null;
+  };
+
   U.faviconUrl = function (raw) {
     var host = U.hostOf(raw);
     if (!host) return '';

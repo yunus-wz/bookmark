@@ -605,6 +605,128 @@ async function until(fn, ms) {
     '实际 ' + (afterFail && afterFail.title)
   );
 
+  console.log('\n访问书签：每次都重新读取最新标题（本地标题服务）');
+  win.__BM_TITLE_API__ = '/api/title';
+  const localCalls = [];
+  let localTitle = '本地标题 V1';
+  win.fetch = function (u, opts) {
+    localCalls.push({ url: String(u), opts: opts || {} });
+    return Promise.resolve({
+      ok: true,
+      text: function () {
+        return Promise.resolve(JSON.stringify({ title: localTitle }));
+      }
+    });
+  };
+  itemByUrl(visitUrl).querySelector('[data-act="visit"]').click();
+  const firstLocal = await until(function () {
+    const b = lsMarks().find(function (x) {
+      return x.url === visitUrl;
+    });
+    return b && b.title === '本地标题 V1';
+  }, 8000);
+  check(firstLocal, '本地 /api/title 优先：第一次点击取回最新标题');
+  check(
+    localCalls.length > 0 && localCalls[0].url.indexOf('/api/title?url=' + encodeURIComponent(visitUrl)) > -1,
+    '请求发往本地 /api/title 并带上目标网址',
+    localCalls.map(function (x) { return x.url; }).join(' | ')
+  );
+  check(localCalls.length > 0 && /[?&]_=\d+/.test(localCalls[0].url), '请求带时间戳防缓存');
+  check(
+    localCalls.length > 0 && localCalls[0].opts && localCalls[0].opts.cache === 'no-store',
+    "fetch 使用 cache: 'no-store'"
+  );
+  check(
+    !localCalls.some(function (x) {
+      return /microlink|allorigins|codetabs|cors\.lol/.test(x.url);
+    }),
+    '本地服务成功时不再请求公共代理'
+  );
+
+  localTitle = '本地标题 V2';
+  const localCountBefore = localCalls.length;
+  itemByUrl(visitUrl).querySelector('[data-act="visit"]').click();
+  const secondLocal = await until(function () {
+    const b = lsMarks().find(function (x) {
+      return x.url === visitUrl;
+    });
+    return b && b.title === '本地标题 V2';
+  }, 8000);
+  check(secondLocal, '再次点击同一书签会重新请求并更新为最新标题');
+  check(localCalls.length > localCountBefore, '每次点击都真的发起新请求（不复用上次结果）');
+  check(
+    localCalls.length > 1 && localCalls[localCalls.length - 1].url !== localCalls[localCalls.length - 2].url,
+    '连续两次请求的防缓存参数不同'
+  );
+
+  console.log('\n访问书签：手填标题永不被覆盖');
+  let manualVisitFetch = 0;
+  win.fetch = function () {
+    manualVisitFetch++;
+    return Promise.reject(new Error('should not fetch'));
+  };
+  const manualItem = itemByUrl('https://manual.example.com/x');
+  check(manualItem !== null, '找到手填标题的书签卡片');
+  manualItem.querySelector('[data-act="visit"]').click();
+  await sleep(400);
+  const manualAfterVisit = lsMarks().find(function (b) {
+    return b.url === 'https://manual.example.com/x';
+  });
+  check(manualAfterVisit && manualAfterVisit.title === '我自己写的标题', '访问时手填标题保持不变');
+  check(manualVisitFetch === 0, '手填标题的书签不会发起标题抓取', manualVisitFetch + ' 次');
+
+  console.log('\n抖音：本地服务 / 无效标题过滤与代理降级');
+  const douyinCalls = [];
+  win.fetch = function (u) {
+    const url = String(u);
+    douyinCalls.push(url);
+    let body = '';
+    if (url.indexOf('/api/title') > -1) {
+      body = JSON.stringify({ title: 'www.douyin.com' }); // 模拟无效标题
+    } else if (url.indexOf('microlink') > -1) {
+      body = JSON.stringify({ status: 'success', data: { title: 'www.douyin.com' } });
+    } else if (url.indexOf('allorigins') > -1) {
+      body = '<!doctype html><html><head><title>抖音-记录美好生活</title></head></html>';
+    } else {
+      body = '<html><head><title>不该用到的兜底代理</title></head></html>';
+    }
+    return Promise.resolve({
+      ok: true,
+      text: function () {
+        return Promise.resolve(body);
+      }
+    });
+  };
+  $('btnAdd').click();
+  await sleep(150);
+  $('editUrl').value = 'https://www.douyin.com/';
+  $('editName').value = '';
+  $('btnSaveEdit').click();
+  const douyinFixed = await until(function () {
+    const b = lsMarks().find(function (x) {
+      return x.url === 'https://www.douyin.com/';
+    });
+    return b && b.title === '抖音-记录美好生活';
+  }, 15000);
+  check(douyinFixed, '抖音书签拿到真实标题「抖音-记录美好生活」');
+  check(
+    douyinCalls.some(function (u) { return u.indexOf('/api/title') > -1; }),
+    '先请求本地标题服务'
+  );
+  check(
+    douyinCalls.some(function (u) { return u.indexOf('microlink') > -1; }),
+    '本地返回无效标题（www.douyin.com）后回退 microlink'
+  );
+  check(
+    douyinCalls.some(function (u) { return u.indexOf('allorigins') > -1; }),
+    'microlink 只返回域名时继续回退代理'
+  );
+  check(
+    !douyinCalls.some(function (u) { return /codetabs|cors\.lol/.test(u); }),
+    '拿到真实标题后不再请求后续代理'
+  );
+  delete win.__BM_TITLE_API__;
+
   console.log('\n设置面板：可批量补抓缺失标题');
   $('btnMore').click();
   await sleep(150);

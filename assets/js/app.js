@@ -695,6 +695,7 @@
       if (!rec) return Promise.reject(new Error('记录不存在'));
       rec.url = data.url;
       rec.title = data.title;
+      rec.titleManual = !!data.titleManual;
       rec.note = data.note;
       if (data.folderId !== undefined) rec.folderId = data.folderId;
       syncFolderString(rec);
@@ -704,6 +705,7 @@
       rec = Store.create({
         url: data.url,
         title: data.title,
+        titleManual: !!data.titleManual,
         folderId: data.folderId || '',
         note: data.note,
         order: maxBookmarkOrder(data.folderId || '') + 1
@@ -951,6 +953,7 @@
       var nb = Store.create({
         url: b.url,
         title: b.title,
+        titleManual: b.titleManual,
         note: b.note,
         addedAt: b.addedAt,
         source: 'copy'
@@ -1015,6 +1018,7 @@
       var nb = Store.create({
         url: b.url,
         title: b.title,
+        titleManual: b.titleManual,
         note: b.note,
         addedAt: b.addedAt,
         source: 'copy'
@@ -1587,19 +1591,29 @@
   }
 
   /**
-   * 打开书签时顺手核对一次标题：页面改了标题就跟着更新，抓不到就保持原样。
-   * 只做「同一条书签的并发去重」——狂点同一个链接时不会重复发请求，
-   * 但每次正常打开都会真的重新抓一次。
+   * 每次打开书签都重新抓一次最新标题：页面改了标题就跟着更新，抓不到就保持原样。
+   * 不做请求缓存 / 合并，连续点击每次都会真的发请求；并发时只认最后一次的结果。
+   * 用户手填标题（titleManual）永远不覆盖。
    */
-  var visitingTitle = Object.create(null);
+  var visitTitleSeq = Object.create(null);
 
   function refreshTitleOnVisit(b) {
+    if (!b || b.titleManual) return;
     if (!/^https?:\/\//i.test(b.url)) return;
-    if (visitingTitle[b.id]) return;
-    visitingTitle[b.id] = true;
-    refreshTitlesInBackground([b]).then(function () {
-      delete visitingTitle[b.id];
-    });
+    var seq = (visitTitleSeq[b.id] || 0) + 1;
+    visitTitleSeq[b.id] = seq;
+    fetchTitle(b.url)
+      .then(function (t) {
+        if (visitTitleSeq[b.id] !== seq) return;
+        if (!t || t === b.title) return;
+        b.title = t;
+        return Store.putMany([b]).then(function () {
+          renderAll();
+        });
+      })
+      .catch(function (err) {
+        console.warn('[title] 访问刷新标题失败', err);
+      });
   }
 
   /* ================= 最近打开 ================= */
@@ -1836,8 +1850,11 @@
 
   /* ================= 编辑弹窗 ================= */
 
+  var editTitleDirty = false;
+
   function bindEditModal() {
     $('editName').addEventListener('input', function () {
+      editTitleDirty = true;
       $('editTitleHint').textContent = '';
     });
 
@@ -1854,31 +1871,42 @@
       }
       var typed = $('editName').value.trim();
       var isEdit = !!$('editId').value;
+      var existing = isEdit ? findById($('editId').value) : null;
+      // 用户手填的标题打上标记，后台刷新与访问时都不覆盖；清空标题则恢复自动获取
+      var manualTitle = isEdit
+        ? (editTitleDirty ? !!typed : !!(existing && existing.titleManual))
+        : !!typed;
 
       // 不等抓标题：先用域名兜底立刻落库，标题后台补
       saveBookmark({
         id: $('editId').value || null,
         url: url,
         title: typed || U.titleFromUrl(url),
+        titleManual: manualTitle,
         folderId: $('editFolderSelect').value || '',
         note: $('editNote').value.trim()
       }).then(function (rec) {
         closeModal('maskEdit');
         renderAll();
-        toast(isEdit ? '已保存' : '已添加' + (typed ? '' : '，正在后台读取标题…'), 'ok');
-        // 用户没自己填标题才自动补，不覆盖手打的
-        if (!typed) refreshTitlesInBackground([rec]);
+        toast(isEdit ? '已保存' : '已添加' + (manualTitle ? '' : '，正在后台读取标题…'), 'ok');
+        if (!rec.titleManual) refreshTitlesInBackground([rec]);
       });
     });
   }
 
   function openEdit(b) {
+    editTitleDirty = false;
     $('editTitle').textContent = b ? '编辑书签' : '添加书签';
     $('editId').value = b ? b.id : '';
     $('editUrl').value = b ? b.url : '';
     $('editName').value = b ? b.title || '' : '';
     $('editNote').value = b ? b.note || '' : '';
-    $('editTitleHint').textContent = b && titleLooksFallback(b) ? '当前是兜底标题，下次打开该网址时会自动更新' : '';
+    $('editTitleHint').textContent =
+      b && b.titleManual
+        ? '这是你手填的标题，不会被自动覆盖；清空标题并保存可恢复自动获取'
+        : b && titleLooksFallback(b)
+          ? '当前是兜底标题，下次打开该网址时会自动更新'
+          : '';
     refreshFolderSelect(b ? b.folderId || '' : state.activeFolderId || '');
     openModal('maskEdit');
     setTimeout(function () {
@@ -2099,9 +2127,20 @@
 
   /* ================= 抓网页标题 ================= */
 
-  var TITLE_BUDGET = 10000; // 单条总预算：microlink + 所有代理加起来不超过 10 秒
-  var TITLE_TIMEOUT = 6000; // 单次请求上限
-  var TITLE_MAX_LEN = 140;
+  var TITLE_BUDGET = 10000; // 单条总预算：本地 API + microlink + 所有代理加起来不超过 10 秒
+  var TITLE_TIMEOUT = 6000; // 单次远程请求上限
+  var TITLE_LOCAL_TIMEOUT = 9000; // 本地 /api/title 上限（服务端自身 8 秒预算）
+
+  /** 每次请求都带时间戳，配合 cache: 'no-store' 绕开浏览器缓存 */
+  function cacheBust(url) {
+    return url + (url.indexOf('?') > -1 ? '&' : '?') + '_=' + Date.now() + Math.random().toString(36).slice(2, 6);
+  }
+
+  /** 本地 Node 服务地址（由 server.js 注入）；静态部署时为 undefined */
+  function titleApiBase() {
+    var api = global.__BM_TITLE_API__;
+    return typeof api === 'string' && api ? api : '';
+  }
 
   /** 元数据接口：自带缓存，多数站点几百毫秒返回。注意不能加 meta=false，会把 title 一起删掉 */
   function TITLE_MICROLINK(url) {
@@ -2140,7 +2179,7 @@
         finish(new Error('timeout'));
       }, timeoutMs);
       try {
-        fetch(url)
+        fetch(url, { cache: 'no-store' })
           .then(function (r) {
             if (!r.ok) throw new Error('HTTP ' + r.status);
             return readUntilTitle(r);
@@ -2192,66 +2231,102 @@
     });
   }
 
-  /** 元数据接口返回的是 JSON */
-  function titleFromMicrolink(text) {
+  /** 元数据接口返回的是 JSON；标题需通过有效性校验（如 www.douyin.com 会被丢弃） */
+  function titleFromMicrolink(text, rawUrl) {
     try {
       var j = JSON.parse(text);
       var t = j && j.data && j.data.title;
       if (!t) return null;
-      t = String(t).replace(/\s+/g, ' ').trim();
-      return t ? t.slice(0, TITLE_MAX_LEN) : null;
+      return U.normalizeTitle(t, rawUrl);
     } catch (e) {
       return null;
     }
   }
 
-  /** 代理返回的是原始 HTML：<title> → og:title → <h1> */
-  function titleFromHtml(html) {
+  /** HTML 标题候选：依次尝试 <title> → og:title → <h1>，返回第一个有效标题 */
+  function titleFromHtml(html, rawUrl) {
     if (!html) return null;
+    var candidates = [];
     var m = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
-    if (!m) {
-      m =
-        /<meta[^>]+property=["']og:title["'][^>]*content=["']([^"']+)["']/i.exec(html) ||
-        /<meta[^>]+content=["']([^"']+)["'][^>]*property=["']og:title["']/i.exec(html);
+    if (m && m[1]) candidates.push(m[1]);
+    var metas = html.match(/<meta\b[^>]*>/gi) || [];
+    for (var i = 0; i < metas.length; i++) {
+      if (!/(?:property|name)\s*=\s*["']?og:title["']?/i.test(metas[i])) continue;
+      var c = /\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(metas[i]);
+      if (c) candidates.push(c[1] || c[2] || c[3] || '');
     }
-    if (!m) m = /<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(html);
-    if (!m) return null;
-    var t = decodeEntities(m[1]).replace(/\s+/g, ' ').trim();
-    return t ? t.slice(0, TITLE_MAX_LEN) : null;
+    var h1 = /<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(html);
+    if (h1 && h1[1]) candidates.push(h1[1].replace(/<[^>]*>/g, ' '));
+    for (var k = 0; k < candidates.length; k++) {
+      var t = U.normalizeTitle(decodeEntities(candidates[k]), rawUrl);
+      if (t) return t;
+    }
+    return null;
+  }
+
+  /** 本地 Node 服务的 /api/title：UA 回退与服务端抓取都在那里完成 */
+  function titleFromLocalApi(target, timeoutMs) {
+    var base = titleApiBase();
+    if (!base) return Promise.resolve(null);
+    var url = base + (base.indexOf('?') > -1 ? '&' : '?') + 'url=' + encodeURIComponent(target);
+    return fetchViaTimeout(cacheBust(url), timeoutMs)
+      .then(function (text) {
+        try {
+          var j = JSON.parse(text);
+          return U.normalizeTitle(j && j.title, target);
+        } catch (e) {
+          return null;
+        }
+      })
+      .catch(function () {
+        return null;
+      });
   }
 
   /**
    * 取网页真实标题。10 秒总预算，超时 / 失败返回 null（调用方保持原名）。
-   * 顺序：microlink 元数据接口 → allorigins → codetabs → cors.lol。
+   * 顺序：本地 /api/title（若由 node server.js 提供）→ microlink → allorigins → codetabs → cors.lol。
    */
   function fetchTitle(rawUrl) {
     var target = U.titleFetchUrl(rawUrl);
     if (!target) return Promise.resolve(null);
     var deadline = Date.now() + TITLE_BUDGET;
 
-    return fetchViaTimeout(TITLE_MICROLINK(target), Math.min(TITLE_TIMEOUT, budgetLeft(deadline)))
-      .then(function (text) {
-        return titleFromMicrolink(text);
-      })
-      .catch(function () {
-        return null;
-      })
-      .then(function (t) {
-        if (t) return t;
-        var next = function (i) {
-          if (i >= TITLE_PROXIES.length || budgetLeft(deadline) <= 1) return Promise.resolve(null);
-          var timeout = Math.min(TITLE_TIMEOUT, budgetLeft(deadline));
-          return fetchViaTimeout(TITLE_PROXIES[i](target), timeout)
-            .then(titleFromHtml)
-            .catch(function () {
-              return null;
-            })
-            .then(function (v) {
-              return v || next(i + 1);
-            });
-        };
-        return next(0);
-      });
+    var fromRemote = function () {
+      return fetchViaTimeout(cacheBust(TITLE_MICROLINK(target)), Math.min(TITLE_TIMEOUT, budgetLeft(deadline)))
+        .then(function (text) {
+          return titleFromMicrolink(text, target);
+        })
+        .catch(function () {
+          return null;
+        })
+        .then(function (t) {
+          if (t) return t;
+          var next = function (i) {
+            if (i >= TITLE_PROXIES.length || budgetLeft(deadline) <= 1) return Promise.resolve(null);
+            var timeout = Math.min(TITLE_TIMEOUT, budgetLeft(deadline));
+            return fetchViaTimeout(cacheBust(TITLE_PROXIES[i](target)), timeout)
+              .then(function (html) {
+                return titleFromHtml(html, target);
+              })
+              .catch(function () {
+                return null;
+              })
+              .then(function (v) {
+                return v || next(i + 1);
+              });
+          };
+          return next(0);
+        });
+    };
+
+    if (!titleApiBase()) return fromRemote();
+
+    return titleFromLocalApi(target, Math.min(TITLE_LOCAL_TIMEOUT, budgetLeft(deadline))).then(function (t) {
+      if (t) return t;
+      if (budgetLeft(deadline) <= 1) return null;
+      return fromRemote();
+    });
   }
 
   /** 标题还等于「域名 / 路径」兜底值，说明从没抓到过真实标题 */
@@ -2267,7 +2342,8 @@
    */
   function refreshTitlesInBackground(records) {
     var targets = (records || []).filter(function (b) {
-      return b && /^https?:\/\//i.test(b.url);
+      // 用户手填的标题永远不覆盖
+      return b && !b.titleManual && /^https?:\/\//i.test(b.url);
     });
     if (!targets.length) return Promise.resolve(0);
 
@@ -2302,7 +2378,7 @@
   /** 批量重抓：把兜底标题换成页面真实标题 */
   function refetchTitles(btn) {
     var targets = state.all.filter(function (b) {
-      return /^https?:\/\//i.test(b.url) && titleLooksFallback(b);
+      return !b.titleManual && /^https?:\/\//i.test(b.url) && titleLooksFallback(b);
     });
     if (!targets.length) {
       toast('没有需要修复的标题', 'ok');
@@ -2420,6 +2496,7 @@
       var rec = Store.create({
         url: raw.url,
         title: raw.title || U.titleFromUrl(raw.url),
+        titleManual: !!raw.titleManual,
         folderId: fid,
         note: raw.note || '',
         addedAt: raw.addedAt || Date.now(),
@@ -2622,7 +2699,7 @@
         '<div style="font-size:12.5px;color:var(--dim);margin-top:14px;line-height:1.7">' +
         '所有数据都保存在这台电脑的浏览器本地，不会上传到任何服务器。<br />' +
         '如果用 <code>file://</code> 直接打开文件，浏览器会禁用 IndexedDB，此时自动降级到 localStorage（上限约 5MB）。<br />' +
-        '数据量大时建议在项目目录执行 <code>python -m http.server 8000</code> 后访问 localhost:8000。<br />' +
+        '数据量大时建议在项目目录执行 <code>node server.js</code> 后访问 <code>http://localhost:8000</code>（自带本地标题抓取服务，抖音等反爬站点也能取到真实标题）。<br />' +
         '快捷键：<code>Ctrl+K</code> 搜索 · <code>Ctrl+A</code> 全选当前列表 · <code>Ctrl+C / X / V</code> 复制 / 剪切 / 粘贴（配合左侧文件夹使用）' +
         '</div>';
       openModal('maskSettings');

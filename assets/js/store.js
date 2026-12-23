@@ -349,6 +349,7 @@
         id: data.id || global.BMUtil.uid(),
         url: url,
         title: data.title || global.BMUtil.titleFromUrl(url),
+        titleManual: !!data.titleManual,
         folderId: data.folderId || '',
         folder: data.folder || '',
         note: data.note || '',
