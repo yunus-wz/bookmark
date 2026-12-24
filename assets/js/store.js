@@ -350,6 +350,7 @@
         url: url,
         title: data.title || global.BMUtil.titleFromUrl(url),
         titleManual: !!data.titleManual,
+        icon: global.BMUtil.normalizeIconUrl(data.icon),
         folderId: data.folderId || '',
         folder: data.folder || '',
         note: data.note || '',

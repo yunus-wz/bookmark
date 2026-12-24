@@ -527,6 +527,11 @@ select {
   object-fit: contain;
   background: #fff;
   border-radius: 7px;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+.favicon img.show {
+  opacity: 1;
 }
 
 .item-body {

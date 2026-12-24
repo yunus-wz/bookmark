@@ -355,72 +355,63 @@
     return t;
   };
 
+  function gogoingOk(resp) {
+    if (!resp || typeof resp !== 'object') return false;
+    if (resp.status !== undefined && Number(resp.status) !== 200) return false;
+    if (resp.error_code !== undefined && Number(resp.error_code) !== 0) return false;
+    return true;
+  }
+
   /** 解析 gogoing analysis 响应：校验状态与标题有效性，失败返回 null */
   U.titleFromGogoing = function (resp, rawUrl) {
-    if (!resp || typeof resp !== 'object') return null;
-    if (resp.status !== undefined && Number(resp.status) !== 200) return null;
-    if (resp.error_code !== undefined && Number(resp.error_code) !== 0) return null;
+    if (!gogoingOk(resp)) return null;
     var t = resp.data && resp.data.title;
     if (!t) return null;
     return U.normalizeTitle(U.normalizeKnownTitle(t, rawUrl), rawUrl);
   };
 
-  U.faviconUrl = function (raw) {
+  /** 只接受 http(s) 图标地址，过滤 javascript: / data: 与超长值 */
+  U.normalizeIconUrl = function (raw) {
+    if (!raw) return '';
+    var s = String(raw).trim();
+    if (s.indexOf('//') === 0) s = 'https:' + s;
+    if (s.length > 500 || !/^https?:\/\/[^\s"'<>]+$/i.test(s)) return '';
+    return s;
+  };
+
+  /** 从 gogoing 响应中取图标地址（与标题同一个响应，拿不到返回空串） */
+  U.iconFromGogoing = function (resp) {
+    if (!gogoingOk(resp)) return '';
+    return U.normalizeIconUrl(resp.data && resp.data.icon);
+  };
+
+  /** 一次解析出标题与图标，避免重复校验响应状态 */
+  U.metaFromGogoing = function (resp, rawUrl) {
+    if (!gogoingOk(resp)) return { title: null, icon: '' };
+    return {
+      title: U.titleFromGogoing(resp, rawUrl),
+      icon: U.normalizeIconUrl(resp.data && resp.data.icon)
+    };
+  };
+
+  /* ---------------- favicon ---------------- */
+
+  /**
+   * 图标候选源，按速度与覆盖率排序，由浏览器直接以 <img> 加载（不依赖 CORS）：
+   *  1. Yandex 图标接口：命中缓存约 0.2 秒，未命中约 1 秒；没收录时返回 1×1 透明图，由调用方跳过
+   *  2. favicon.im：约 0.5~1.5 秒，覆盖面更广一些
+   *  3. icon.horse：原方案，冷门域名首次可能要数秒到数十秒，仅作最后兜底
+   * 不再用 fetch + Cache API 中转（省去 CORS 与 blob 开销，直接走浏览器 HTTP 缓存）。
+   */
+  U.faviconCandidates = function (raw) {
     var host = U.hostOf(raw);
-    if (!host) return '';
-    return 'https://icon.horse/icon/' + host;
+    if (!host) return [];
+    return [
+      'https://favicon.yandex.net/favicon/v2/https://' + host + '?size=32',
+      'https://favicon.im/' + host,
+      'https://icon.horse/icon/' + host
+    ];
   };
-
-  /* ---------- favicon 缓存 ---------- */
-  var _favCacheName = 'bm-favicons-v1';
-  var _favCache = null;
-  var _FAV_TTL = 30 * 24 * 60 * 60 * 1000; // 1 个月
-
-  function getFavCache() {
-    if (_favCache) return Promise.resolve(_favCache);
-    if (!('caches' in window)) return Promise.resolve(null);
-    return caches.open(_favCacheName).then(function (c) { _favCache = c; return c; });
-  }
-
-  function getFavMeta() {
-    try { return JSON.parse(localStorage.getItem('bm-fav-meta') || '{}'); } catch (e) { return {}; }
-  }
-  function setFavMeta(meta) {
-    try { localStorage.setItem('bm-fav-meta', JSON.stringify(meta)); } catch (e) {}
-  }
-
-  U.fetchFavicon = function (url) {
-    var meta = getFavMeta();
-    var ts = meta[url] || 0;
-    var expired = Date.now() - ts > _FAV_TTL;
-
-    return getFavCache().then(function (cache) {
-      if (!cache) return fetch(url).then(function (r) { return r.ok ? r.blob() : null; }).catch(function () { return null; });
-
-      if (!expired) {
-        return cache.match(url).then(function (hit) {
-          if (hit) return hit.blob();
-          return fetchAndCache(cache, url);
-        });
-      }
-      // 过期：删旧的再重新抓
-      return cache.delete(url).then(function () {
-        return fetchAndCache(cache, url);
-      });
-    });
-  };
-
-  function fetchAndCache(cache, url) {
-    return fetch(url).then(function (r) {
-      if (!r.ok) return null;
-      var clone = r.clone();
-      cache.put(url, clone);
-      var meta = getFavMeta();
-      meta[url] = Date.now();
-      setFavMeta(meta);
-      return r.blob();
-    }).catch(function () { return null; });
-  }
 
   /** 首字母，用于 favicon 加载失败时的兜底色块 */
   U.initialOf = function (text, url) {

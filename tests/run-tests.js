@@ -170,6 +170,60 @@ group('gogoing 响应解析与抖音标题归一化', function () {
   eq(U.normalizeKnownTitle('【抖音】记录美好生活', 'https://example.com/'), '【抖音】记录美好生活', '非抖音域名不做替换');
 });
 
+/* ---------------- 图标（favicon） ---------------- */
+
+group('图标地址解析与候选源', function () {
+  const icon = 'https://cdn.gogoing.work/bookmark/www.douyin.com.png';
+  eq(U.normalizeIconUrl(icon), icon, '接受 https 图标地址');
+  eq(U.normalizeIconUrl('  http://a.com/i.png  '), 'http://a.com/i.png', '接受 http 图标地址并去空白');
+  eq(U.normalizeIconUrl('//a.com/i.png'), 'https://a.com/i.png', '协议相对地址补 https');
+  eq(U.normalizeIconUrl('javascript:alert(1)'), '', '拒绝 javascript: 图标地址');
+  eq(U.normalizeIconUrl('data:image/png;base64,AAAA'), '', '拒绝 data: 图标（避免撑爆 localStorage）');
+  eq(U.normalizeIconUrl(''), '', '空图标返回空串');
+
+  eq(U.iconFromGogoing({ status: 200, error_code: 0, data: { title: 'x', icon: icon } }), icon, '从 gogoing 响应取出 data.icon');
+  eq(
+    U.iconFromGogoing({ status: 200, error_code: 0, data: { title: 'x', icon: 'javascript:alert(1)' } }),
+    '',
+    'gogoing 返回非法图标地址时丢弃'
+  );
+  eq(U.iconFromGogoing({ status: 401, error_code: 401, data: false }), '', '错误响应不取图标');
+
+  eq(
+    U.metaFromGogoing({ status: 200, error_code: 0, data: { title: 'GitHub', icon: icon } }, 'https://github.com/'),
+    { title: 'GitHub', icon: icon },
+    '一次解析出标题和图标'
+  );
+  eq(
+    U.metaFromGogoing({ status: 200, error_code: 0, data: { title: 'www.douyin.com', icon: icon } }, 'https://www.douyin.com/'),
+    { title: null, icon: icon },
+    '标题无效时仍保留图标'
+  );
+  eq(
+    U.metaFromGogoing({ status: 500, error_code: 500, data: { title: 'x', icon: icon } }, 'https://a.com/'),
+    { title: null, icon: '' },
+    '错误响应标题和图标都为空'
+  );
+
+  eq(
+    U.faviconCandidates('https://www.douyin.com/video/1'),
+    [
+      'https://favicon.yandex.net/favicon/v2/https://douyin.com?size=32',
+      'https://favicon.im/douyin.com',
+      'https://icon.horse/icon/douyin.com'
+    ],
+    '图标候选顺序：Yandex → favicon.im → icon.horse，host 去 www'
+  );
+  eq(U.faviconCandidates('不是链接'), [], '无效网址没有图标候选源');
+
+  eq(win.BMStore.create({ url: 'https://www.douyin.com/', title: '抖音', icon: icon }).icon, icon, 'Store.create 保存 icon 字段');
+  eq(
+    win.BMStore.create({ url: 'https://a.com/', title: 'A', icon: 'data:image/png;base64,AAAA' }).icon,
+    '',
+    'Store.create 丢弃 data: 图标'
+  );
+});
+
 /* ---------------- parser ---------------- */
 
 const sample = fs.readFileSync(path.join(root, 'samples', 'bookmarks-example.html'), 'utf8');
@@ -258,6 +312,7 @@ group('纯前端方案：无本地服务依赖', function () {
 
   const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
   const app = fs.readFileSync(path.join(root, 'assets', 'js', 'app.js'), 'utf8');
+  const util = fs.readFileSync(path.join(root, 'assets', 'js', 'util.js'), 'utf8');
   const css = fs.readFileSync(path.join(root, 'assets', 'css', 'styles.css'), 'utf8');
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 
@@ -272,6 +327,11 @@ group('纯前端方案：无本地服务依赖', function () {
   );
   ok(/service\.gogoing\.work\/api\/bookmark\/analysis/.test(app) || /GOGOING_API/.test(app), 'app.js 通过 gogoing 远程解析接口获取标题');
   ok(/POST/.test(app) && /gogoingHeaders/.test(app), 'app.js 以带签名的 POST 请求调用远程解析接口');
+  ok(
+    /favicon\.yandex\.net/.test(util) && /favicon\.im/.test(util),
+    'favicon 优先使用更快的 Yandex / favicon.im 图标源，icon.horse 仅兜底'
+  );
+  ok(!/caches\.open|bm-favicons|bm-fav-meta/.test(util + app), '不再用 fetch + Cache API 中转缓存 favicon');
   ok(!pkg.scripts || !pkg.scripts.start, 'package.json 不再提供启动本地服务的脚本');
   ok(!pkg.dependencies || !Object.keys(pkg.dependencies).length, '运行时仍然零依赖');
 });

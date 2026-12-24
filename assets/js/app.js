@@ -429,6 +429,12 @@
 
   var _favObserver = null;
 
+  /** 首字母色块上的图标占位；加载成功前透明，失败则移除露出首字母 */
+  function faviconHtml(b) {
+    if (!U.hostOf(b.url)) return '';
+    return '<img data-favicon="' + esc(b.url) + '" alt="" decoding="async" referrerpolicy="no-referrer" />';
+  }
+
   function observeFavicons(container) {
     if (!('IntersectionObserver' in window)) {
       var imgs = container.querySelectorAll('img[data-favicon]');
@@ -451,17 +457,39 @@
     }
   }
 
+  /**
+   * 图标候选源依次尝试：成功加载且不是 1×1 占位图才显示；
+   * 失败就试下一个，全部失败移除 <img>，露出底下的首字母。
+   */
   function loadFavicon(img) {
-    var url = img.getAttribute('data-favicon');
-    if (!url) return;
+    var raw = img.getAttribute('data-favicon');
     img.removeAttribute('data-favicon');
-    U.fetchFavicon(url).then(function (blob) {
-      if (!blob) { img.remove(); return; }
-      var objUrl = URL.createObjectURL(blob);
-      img.onload = function () { URL.revokeObjectURL(objUrl); };
-      img.onerror = function () { URL.revokeObjectURL(objUrl); img.remove(); };
-      img.src = objUrl;
-    }).catch(function () { img.remove(); });
+    if (!raw) return;
+    var candidates = U.faviconCandidates(raw);
+    var index = 0;
+    var next = function () {
+      if (index >= candidates.length) {
+        img.remove();
+        return;
+      }
+      if (img.isConnected === false) return;
+      img.onload = function () {
+        img.onload = img.onerror = null;
+        // Yandex 对没收录的站点返回 1×1 透明 PNG，视为无图标继续降级
+        if (img.naturalWidth <= 1 && img.naturalHeight <= 1) {
+          next();
+          return;
+        }
+        img.classList.add('show');
+      };
+      img.onerror = function () {
+        img.onload = img.onerror = null;
+        if (img.isConnected === false) return;
+        next();
+      };
+      img.src = candidates[index++];
+    };
+    next();
   }
 
   function renderList() {
@@ -551,15 +579,12 @@
     if (path.length > 90) path = path.slice(0, 90) + '…';
     var urlLine = U.highlight(esc(path), tokens);
     var sel = !!state.selected[b.id];
-    var fav = U.faviconUrl(b.url);
     var folderName = b.folderId ? (folderById(b.folderId) || {}).name : '';
 
     return (
       '<div class="item' + (sel ? ' selected' : '') + '" data-id="' + b.id + '" data-type="bookmark" draggable="true">' +
       '<label class="item-check"><input type="checkbox" data-act="select"' + (sel ? ' checked' : '') + ' /></label>' +
-      '<div class="favicon"><span>' + esc(U.initialOf(b.title, b.url)) + '</span>' +
-      (fav ? '<img data-favicon="' + esc(fav) + '" alt="" />' : '') +
-      '</div>' +
+      '<div class="favicon"><span>' + esc(U.initialOf(b.title, b.url)) + '</span>' + faviconHtml(b) + '</div>' +
       '<div class="item-body">' +
       '<a class="item-title" href="' + esc(b.url) + '" target="_blank" rel="noreferrer noopener" data-act="visit" data-url="' + esc(b.url) + '">' + title + '</a>' +
       '<div class="item-url" title="' + esc(b.url) + '">' + urlLine + '</div>' +
@@ -693,6 +718,7 @@
     if (data.id) {
       rec = findById(data.id);
       if (!rec) return Promise.reject(new Error('记录不存在'));
+      if (data.url !== rec.url) rec.icon = ''; // 换了网址，旧图标作废
       rec.url = data.url;
       rec.title = data.title;
       rec.titleManual = !!data.titleManual;
@@ -954,6 +980,7 @@
         url: b.url,
         title: b.title,
         titleManual: b.titleManual,
+        icon: b.icon,
         note: b.note,
         addedAt: b.addedAt,
         source: 'copy'
@@ -1019,6 +1046,7 @@
         url: b.url,
         title: b.title,
         titleManual: b.titleManual,
+        icon: b.icon,
         note: b.note,
         addedAt: b.addedAt,
         source: 'copy'
@@ -1603,10 +1631,18 @@
     var seq = (visitTitleSeq[b.id] || 0) + 1;
     visitTitleSeq[b.id] = seq;
     fetchTitle(b.url)
-      .then(function (t) {
+      .then(function (meta) {
         if (visitTitleSeq[b.id] !== seq) return;
-        if (!t || t === b.title) return;
-        b.title = t;
+        var changed = false;
+        if (meta.icon && meta.icon !== b.icon) {
+          b.icon = meta.icon;
+          changed = true;
+        }
+        if (meta.title && meta.title !== b.title) {
+          b.title = meta.title;
+          changed = true;
+        }
+        if (!changed) return;
         return Store.putMany([b]).then(function () {
           renderAll();
         });
@@ -1651,12 +1687,10 @@
     var items = recentIds().map(findById).filter(Boolean).slice(0, 5);
     pop.innerHTML = items.length
       ? items.map(function (b) {
-          var fav = U.faviconUrl(b.url);
           return (
             '<a class="rp-item" href="' + esc(b.url) + '" target="_blank" rel="noreferrer noopener" data-id="' + esc(b.id) + '">' +
             // 先显示首字母色块兜底，图标到了再盖上去，不会先空一块
-            '<span class="favicon"><span>' + esc(U.initialOf(b.title, b.url)) + '</span>' +
-            (fav ? '<img data-favicon="' + esc(fav) + '" alt="" />' : '') +
+            '<span class="favicon"><span>' + esc(U.initialOf(b.title, b.url)) + '</span>' + faviconHtml(b) +
             '</span>' +
             '<span class="rp-title" title="' + esc(b.title || b.url) + '">' + esc(b.title || U.titleFromUrl(b.url)) + '</span>' +
             '</a>'
@@ -2137,18 +2171,19 @@
 
   /**
    * gogoing.work 同款远程解析接口：纯前端直连，无需任何本地服务。
-   * 请求头 timestamp / version / sign，请求体 { url }，通常 100~300ms 返回 data.title。
+   * 请求头 timestamp / version / sign，请求体 { url }，通常 100~300ms 返回 data.title 与 data.icon。
+   * 返回 { title, icon }；超时 / 失败时两者都为空。
    */
-  function fetchGogoingTitle(target, timeoutMs) {
+  function fetchGogoingMeta(target, timeoutMs) {
     var ts = String(Math.floor(Date.now() / 1000));
     var ctrl = typeof global.AbortController === 'function' ? new global.AbortController() : null;
     return new Promise(function (resolve) {
       var done = false;
-      var finish = function (t) {
+      var finish = function (meta) {
         if (done) return;
         done = true;
         clearTimeout(timer);
-        resolve(t);
+        resolve(meta || { title: null, icon: '' });
       };
       var timer = setTimeout(function () {
         if (ctrl) {
@@ -2173,7 +2208,7 @@
             return typeof r.json === 'function' ? r.json() : r.text().then(JSON.parse);
           })
           .then(function (j) {
-            finish(U.titleFromGogoing(j, target));
+            finish(U.metaFromGogoing(j, target));
           })
           .catch(function () {
             finish(null);
@@ -2307,18 +2342,23 @@
   }
 
   /**
-   * 取网页真实标题。10 秒总预算，超时 / 失败返回 null（调用方保持原名）。
-   * 顺序：gogoing 远程解析接口（约 100~300ms，抖音等反爬站点也能取到真实标题）
+   * 取网页真实标题与图标地址。10 秒总预算，超时 / 失败返回 { title: null, icon: '' }（调用方保持原名）。
+   * 顺序：gogoing 远程解析接口（约 100~300ms，抖音等反爬站点也能取到真实标题，同时返回图标地址）
    *      → microlink → allorigins → codetabs → cors.lol（HTML 按 <title> → og:title → <h1> 提取）。
+   * 只有 gogoing 会返回 icon；后续兜底只补标题，不丢弃已拿到的 icon。
    */
   function fetchTitle(rawUrl) {
     var target = U.titleFetchUrl(rawUrl);
-    if (!target) return Promise.resolve(null);
+    if (!target) return Promise.resolve({ title: null, icon: '' });
     var deadline = Date.now() + TITLE_BUDGET;
 
-    var fromRemote = function () {
+    var finish = function (title, icon) {
+      return { title: title || null, icon: icon || '' };
+    };
+
+    var fromFallbacks = function (icon) {
       var left = Math.min(TITLE_TIMEOUT, budgetLeft(deadline));
-      if (left <= 1) return Promise.resolve(null);
+      if (left <= 1) return Promise.resolve(finish(null, icon));
       return fetchViaTimeout(cacheBust(TITLE_MICROLINK(target)), left)
         .then(function (text) {
           return titleFromMicrolink(text, target);
@@ -2327,9 +2367,9 @@
           return null;
         })
         .then(function (t) {
-          if (t) return t;
+          if (t) return finish(t, icon);
           var next = function (i) {
-            if (i >= TITLE_PROXIES.length || budgetLeft(deadline) <= 1) return Promise.resolve(null);
+            if (i >= TITLE_PROXIES.length || budgetLeft(deadline) <= 1) return Promise.resolve(finish(null, icon));
             var timeout = Math.min(TITLE_TIMEOUT, budgetLeft(deadline));
             return fetchViaTimeout(cacheBust(TITLE_PROXIES[i](target)), timeout)
               .then(function (html) {
@@ -2339,17 +2379,17 @@
                 return null;
               })
               .then(function (v) {
-                return v || next(i + 1);
+                return v ? finish(v, icon) : next(i + 1);
               });
           };
           return next(0);
         });
     };
 
-    return fetchGogoingTitle(target, Math.min(TITLE_TIMEOUT, budgetLeft(deadline))).then(function (t) {
-      if (t) return t;
-      if (budgetLeft(deadline) <= 1) return null;
-      return fromRemote();
+    return fetchGogoingMeta(target, Math.min(TITLE_TIMEOUT, budgetLeft(deadline))).then(function (meta) {
+      if (meta.title) return meta;
+      if (budgetLeft(deadline) <= 1) return meta;
+      return fromFallbacks(meta.icon);
     });
   }
 
@@ -2379,11 +2419,18 @@
         setTimeout(resolve, wait);
       }).then(function () {
         return fetchTitle(b.url);
-      }).then(function (t) {
+      }).then(function (meta) {
         // 没抓到就什么都不做：保持原来的名字，绝不用空标题覆盖
-        if (!t || t === b.title) return;
-        b.title = t;
-        updated.push(b);
+        var changed = false;
+        if (meta.icon && meta.icon !== b.icon) {
+          b.icon = meta.icon;
+          changed = true;
+        }
+        if (meta.title && meta.title !== b.title) {
+          b.title = meta.title;
+          changed = true;
+        }
+        if (changed) updated.push(b);
       });
     })
       .then(function () {
@@ -2418,11 +2465,17 @@
       var updated = [];
       btn.disabled = true;
       runPool(targets, 3, function (b) {
-        return fetchTitle(b.url).then(function (t) {
-          if (t && t !== b.title) {
-            b.title = t;
-            updated.push(b);
+        return fetchTitle(b.url).then(function (meta) {
+          var changed = false;
+          if (meta.icon && meta.icon !== b.icon) {
+            b.icon = meta.icon;
+            changed = true;
           }
+          if (meta.title && meta.title !== b.title) {
+            b.title = meta.title;
+            changed = true;
+          }
+          if (changed) updated.push(b);
           done++;
           btn.textContent = '抓取中 ' + done + ' / ' + targets.length;
         });
@@ -2521,6 +2574,7 @@
         url: raw.url,
         title: raw.title || U.titleFromUrl(raw.url),
         titleManual: !!raw.titleManual,
+        icon: raw.icon,
         folderId: fid,
         note: raw.note || '',
         addedAt: raw.addedAt || Date.now(),

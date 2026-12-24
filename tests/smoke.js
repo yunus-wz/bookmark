@@ -514,7 +514,13 @@ async function until(fn, ms) {
           ok: true,
           status: 200,
           text: function () {
-            return Promise.resolve(JSON.stringify({ status: 200, error_code: 0, data: { title: 'Example 网页真标题' } }));
+            return Promise.resolve(
+              JSON.stringify({
+                status: 200,
+                error_code: 0,
+                data: { title: 'Example 网页真标题', icon: 'https://cdn.gogoing.work/bookmark/example.com.png' }
+              })
+            );
           }
         });
       }, 400);
@@ -543,6 +549,14 @@ async function until(fn, ms) {
     return b && b.title === 'Example 网页真标题';
   }, 15000);
   check(bgDone, '后台抓到标题后自动更新落库');
+  const addedRec = lsMarks().find(function (b) {
+    return b.url === 'https://example.com/deep/page';
+  });
+  check(
+    !!addedRec && addedRec.icon === 'https://cdn.gogoing.work/bookmark/example.com.png',
+    '拿到标题时同时保存接口返回的 icon 字段',
+    '实际 ' + (addedRec && addedRec.icon)
+  );
   check(addFetch > 0, '后台确实发起了远程接口抓取', addFetch + ' 次');
 
   console.log('\n手动添加：抓不到标题时保持域名兜底不变');
@@ -629,13 +643,16 @@ async function until(fn, ms) {
   console.log('\n访问书签：每次都重新读取最新标题（gogoing 远程解析接口）');
   const remoteCalls = [];
   let remoteTitle = '远程接口标题 V1';
+  let remoteIcon = 'https://cdn.gogoing.work/bookmark/bg1-v1.png';
   win.fetch = function (u, opts) {
     remoteCalls.push({ url: String(u), opts: opts || {} });
     return Promise.resolve({
       ok: true,
       status: 200,
       text: function () {
-        return Promise.resolve(JSON.stringify({ status: 200, error_code: 0, data: { title: remoteTitle } }));
+        return Promise.resolve(
+          JSON.stringify({ status: 200, error_code: 0, data: { title: remoteTitle, icon: remoteIcon } })
+        );
       }
     });
   };
@@ -673,6 +690,7 @@ async function until(fn, ms) {
   );
 
   remoteTitle = '远程接口标题 V2';
+  remoteIcon = 'https://cdn.gogoing.work/bookmark/bg1-v2.png';
   const remoteCountBefore = remoteCalls.filter(isGogoCall).length;
   itemByUrl(visitUrl).querySelector('[data-act="visit"]').click();
   const secondRemote = await until(function () {
@@ -682,6 +700,14 @@ async function until(fn, ms) {
     return b && b.title === '远程接口标题 V2';
   }, 8000);
   check(secondRemote, '再次点击同一书签会重新请求并更新为最新标题');
+  const recAfterV2 = lsMarks().find(function (x) {
+    return x.url === visitUrl;
+  });
+  check(
+    !!recAfterV2 && recAfterV2.icon === 'https://cdn.gogoing.work/bookmark/bg1-v2.png',
+    '访问刷新标题时同步更新 icon 字段',
+    '实际 ' + (recAfterV2 && recAfterV2.icon)
+  );
   const gogoAfter = remoteCalls.filter(isGogoCall);
   check(gogoAfter.length > remoteCountBefore, '每次点击都真的发起新请求（不复用上次结果）');
   check(
@@ -759,6 +785,57 @@ async function until(fn, ms) {
     }),
     '远程接口成功时不会触发任何兜底代理'
   );
+
+  console.log('\n图标：接口返回的 icon 一并保存，页面图标按 Yandex → favicon.im → icon.horse 降级');
+  const douyinRec = lsMarks().find(function (b) {
+    return b.url === 'https://www.douyin.com/';
+  });
+  check(
+    !!douyinRec && douyinRec.icon === 'https://cdn.gogoing.work/bookmark/www.douyin.com.png',
+    '抓到抖音标题时一并保存接口返回的 icon',
+    '实际 ' + (douyinRec && douyinRec.icon)
+  );
+
+  // jsdom 没有 IntersectionObserver，observeFavicons 会立即调用 loadFavicon
+  const favCard = itemByUrl(visitUrl);
+  const favImg = favCard && favCard.querySelector('.favicon img');
+  check(!!favImg, '书签卡片渲染图标 <img> 占位');
+  check(
+    !!favImg && favImg.getAttribute('src') === 'https://favicon.yandex.net/favicon/v2/https://bg1.example.com?size=32',
+    '图标优先请求 Yandex 图标源（host 去 www）',
+    favImg && favImg.getAttribute('src')
+  );
+  check(!!favImg && !favImg.classList.contains('show'), '图片加载成功前保持透明，不遮住首字母');
+  // 模拟 Yandex 返回 1×1 透明占位图（未收录该站点）→ 切到 favicon.im
+  if (favImg) {
+    Object.defineProperty(favImg, 'naturalWidth', { configurable: true, value: 1 });
+    Object.defineProperty(favImg, 'naturalHeight', { configurable: true, value: 1 });
+    favImg.dispatchEvent(new win.Event('load'));
+  }
+  check(
+    !!favImg && favImg.getAttribute('src') === 'https://favicon.im/bg1.example.com',
+    'Yandex 返回 1×1 透明占位图时降级到 favicon.im',
+    favImg && favImg.getAttribute('src')
+  );
+  // 模拟 favicon.im 加载失败 → 切到 icon.horse
+  if (favImg) favImg.dispatchEvent(new win.Event('error'));
+  check(
+    !!favImg && favImg.getAttribute('src') === 'https://icon.horse/icon/bg1.example.com',
+    'favicon.im 加载失败时降级到 icon.horse',
+    favImg && favImg.getAttribute('src')
+  );
+  // icon.horse 也失败 → 移除 <img>，露出底下的首字母色块
+  if (favImg) favImg.dispatchEvent(new win.Event('error'));
+  check(!!favCard && !favCard.querySelector('.favicon img'), '全部图标源失败时移除 <img>，保留首字母色块');
+
+  const okCard = itemByUrl('https://www.douyin.com/');
+  const okImg = okCard && okCard.querySelector('.favicon img');
+  if (okImg) {
+    Object.defineProperty(okImg, 'naturalWidth', { configurable: true, value: 32 });
+    Object.defineProperty(okImg, 'naturalHeight', { configurable: true, value: 32 });
+    okImg.dispatchEvent(new win.Event('load'));
+  }
+  check(!!okImg && okImg.classList.contains('show'), '图标加载成功后加上 .show 盖住首字母');
 
   console.log('\n抖音：远程接口无有效标题时过滤并逐级降级');
   const douyinCalls = [];
@@ -862,7 +939,11 @@ async function until(fn, ms) {
                   status: 200,
                   error_code: 0,
                   type: 'object',
-                  data: { title: '【抖音】记录美好生活', url: 'https://www.douyin.com/' }
+                  data: {
+                    title: '【抖音】记录美好生活',
+                    url: 'https://www.douyin.com/',
+                    icon: 'https://cdn.gogoing.work/bookmark/www.douyin.com.png'
+                  }
                 })
               );
             }
@@ -918,6 +999,20 @@ async function until(fn, ms) {
     });
   }, 8000);
   check(fileDouyin, 'file:// 下保存抖音书签后通过远程接口更新为真实标题「抖音-记录美好生活」');
+  const fileDouyinRec = JSON.parse(fileWin.localStorage.getItem('bookmark-manager:v1') || '[]').find(function (b) {
+    return b.url === 'https://www.douyin.com/';
+  });
+  check(
+    !!fileDouyinRec && fileDouyinRec.icon === 'https://cdn.gogoing.work/bookmark/www.douyin.com.png',
+    'file:// 下同样把接口返回的 icon 存入本地记录',
+    '实际 ' + (fileDouyinRec && fileDouyinRec.icon)
+  );
+  const fileFavImg = fileDoc.querySelector('#grid .favicon img');
+  check(
+    !!fileFavImg && /^https:\/\/favicon\.yandex\.net\//.test(fileFavImg.getAttribute('src') || ''),
+    'file:// 下图标由浏览器直接请求 Yandex 图标源（不依赖本地服务）',
+    fileFavImg && fileFavImg.getAttribute('src')
+  );
 
   const fileIsGogo = function (c) {
     return c.url.indexOf('https://service.gogoing.work/api/bookmark/analysis') === 0;
